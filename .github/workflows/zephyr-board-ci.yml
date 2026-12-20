@@ -87,35 +87,19 @@ env:
   PROMOTION_IGNORE_BOARDS: ${{ vars.PROMOTION_IGNORE_BOARDS }}
 
   # CI/CD snapshot, after each promotion that moved a main branch (job
-  # "snapshot"): build the SDK installers from the new tag on the zsod Jenkins,
-  # write snapshot.json, and start the job that publishes the CI/CD Snapshots
-  # pages. While SNAPSHOT_ENABLED is not 'true' nothing is started. While
-  # SNAPSHOT_DRY_RUN is 'true' the publish job runs with DRY_RUN and publishes
-  # nothing. A manual run with snapshot_tag follows its own dry_run box.
+  # "snapshot"): the Jenkins job SNAPSHOT_JOB (on the same Jenkins as
+  # JENKINS_JOB) builds the SDK installers from the new tag, writes
+  # snapshot.json, copies it next to the nightly's test reports and starts the
+  # job that publishes the CI/CD Snapshots pages. The server addresses, the
+  # board table and the login for the installer Jenkins are kept in that
+  # Jenkins job, not here. While SNAPSHOT_ENABLED is not 'true' nothing is
+  # started. While SNAPSHOT_DRY_RUN is 'true' the publish job runs with
+  # DRY_RUN and publishes nothing. A manual run with snapshot_tag follows its
+  # own dry_run box.
   SNAPSHOT_ENABLED: 'true'
   SNAPSHOT_DRY_RUN: 'false'
-  SNAPSHOT_PUBLISH_JOB: 'zsod_utils_publish_cicd_snapshot'        # on the zsod Jenkins
-  INSTALLER_WAIT_MINUTES: '120'                                    # an installer build normally takes 30-40 minutes
-  # The installer and test report servers are internal, so their addresses are
-  # secrets (kept out of this public file and hidden in the logs):
-  #   SNAPSHOT_INSTALLER_URL  <job>/<build>/output/*-linux-x64-installer.run is under it
-  #   SNAPSHOT_REPORTS_URL    <NIGHTLY|DEV>/<run tag>/<board folder>/report.html is under it
-  #   SNAPSHOT_UPLOAD_HOST    user@host the runner copies snapshot.json to with ssh/scp
-  #                           (the runner's ssh key must be allowed there), or
-  #                           local when that folder is on the runner machine itself
-  #   SNAPSHOT_UPLOAD_DIR     the folder on that host that SNAPSHOT_REPORTS_URL serves
-  # snapshot.json goes next to the nightly's run results:
-  #   SNAPSHOT_UPLOAD_DIR/<NIGHTLY|DEV>/<run tag>/snapshot.json
-  #   = SNAPSHOT_REPORTS_URL/<NIGHTLY|DEV>/<run tag>/snapshot.json
-  # One line per board: name in the nightly's BOARD_RESULT lines, its folder
-  # on the reports server, its name in the snapshot, its SoC family, and the
-  # zsod Jenkins job that builds that family's installer.
-  SNAPSHOT_BOARDS: |
-    am13e230     lp-am13e230     lp_am13e230     AM13E2X  zsod_am13e2x_zephyr_sdk
-    am62l        am62l           am62l_evm       AM62L    zsod_am62l_zephyr_sdk
-    mspm0g3519   lp_mspm0g3519   lp_mspm0g3519   MSPM0    zsod_mspm0_zephyr_sdk
-    mspm0l2228   lp_mspm0l2228   lp_mspm0l2228   MSPM0    zsod_mspm0_zephyr_sdk
-    mspm33c321a  lp_mspm33c321a  lp_mspm33c321a  MSPM33   zsod_mspm33_zephyr_sdk
+  SNAPSHOT_JOB: 'ZEPHYR_DOCKER/Zephyr_CICD_Snapshot'
+  SNAPSHOT_WAIT_MINUTES: '240'      # installers (up to 2 h) + publish (up to 1 h) + time in the queue
 
   # Wait for this pull request's other checks before spending board time, and
   # skip the board tests if any of them failed, timed out or could not start.
@@ -1638,10 +1622,9 @@ jobs:
     permissions:
       contents: read
     env:
-      # The zsod Jenkins: the 4 installer jobs and the snapshot publish job.
-      ZSOD_URL: ${{ secrets.ZSOD_JENKINS_URL }}
-      ZSOD_USER: ${{ secrets.ZSOD_JENKINS_USER }}
-      ZSOD_TOKEN: ${{ secrets.ZSOD_JENKINS_TOKEN }}
+      SECRET_URL: ${{ secrets.JENKINS_URL }}
+      JENKINS_USER: ${{ secrets.JENKINS_USER }}
+      JENKINS_TOKEN: ${{ secrets.JENKINS_TOKEN }}
       REPO: ${{ github.repository }}
       GH_TOKEN: ${{ github.token }}
       P_TAG: ${{ needs.promotion.outputs.tag }}
@@ -1656,13 +1639,8 @@ jobs:
       IN_IGNORE: ${{ inputs.ignore_boards }}
       IN_DRY: ${{ inputs.dry_run }}
       IN_NEXT: ${{ inputs.zephyr_next_branch }}
-      INSTALLER_FILES_URL: ${{ secrets.SNAPSHOT_INSTALLER_URL }}
-      REPORTS_URL: ${{ secrets.SNAPSHOT_REPORTS_URL }}
-      UPLOAD_HOST: ${{ secrets.SNAPSHOT_UPLOAD_HOST }}
-      UPLOAD_DIR: ${{ secrets.SNAPSHOT_UPLOAD_DIR }}
-      PUBLISH_WAIT_MINUTES: '60'
     steps:
-      - name: Build the installers, write snapshot.json and publish the snapshot
+      - name: Build the installers, write snapshot.json and publish the snapshot (Jenkins)
         shell: bash
         run: |
           set -euo pipefail
@@ -1673,18 +1651,17 @@ jobs:
 
           # ---- What to publish ------------------------------------------------
           if [[ -n "${IN_TAG:-}" ]]; then
-            TAG="$IN_TAG"; TIZ_REF="${IN_TIZ_REF:-$IN_TAG}"; Z_COMMIT=""; RUN_TYPE=NIGHTLY
+            TAG="$IN_TAG"; TIZ_REF="${IN_TIZ_REF:-}"; Z_COMMIT=""; RUN_TYPE=NIGHTLY
             # A manual run publishes for real only when its dry_run box is unticked.
             DRY=true; [[ "${IN_DRY:-true}" == "false" ]] && DRY=false
             IGN_RAW="${IN_IGNORE:-${PROMOTION_IGNORE_BOARDS:-}}"; WHO="manual run (snapshot only)"
           else
-            TAG="${P_TAG:-}"; TIZ_REF="${P_TAG:-}"; Z_COMMIT="${P_ZEPHYR:-}"; RUN_TYPE="${P_RUN_TYPE:-NIGHTLY}"
+            TAG="${P_TAG:-}"; TIZ_REF=""; Z_COMMIT="${P_ZEPHYR:-}"; RUN_TYPE="${P_RUN_TYPE:-NIGHTLY}"
             DRY="${SNAPSHOT_DRY_RUN:-true}"; IGN_RAW="${P_IGNORED:-}"; WHO="promotion of Jenkins nightly build #${P_BUILD:-?}"
             IN_INSTALLERS=""
           fi
           [[ "$IGN_RAW" == "none" ]] && IGN_RAW=""
           IGNORE=$(echo "$IGN_RAW" | tr 'A-Z,' 'a-z ' | xargs || true)
-          ignored() { [[ " $IGNORE " == *" $1 "* ]]; }
           [[ "$DRY" == "true" ]] || DRY=false
           [[ "$RUN_TYPE" =~ ^(NIGHTLY|DEV)$ ]] || RUN_TYPE=NIGHTLY
           if [[ ! "$TAG" =~ ^cicd\.v[0-9]+\.[0-9]+\.[0-9]+\.([0-9]{12})$ ]]; then
@@ -1694,7 +1671,9 @@ jobs:
           if [[ -n "${P_RUN_TAG:-}" && "$P_RUN_TAG" != "$RUN_TAG" ]]; then
             fail "the tag ${TAG} does not match the nightly run ${P_RUN_TAG}"
           fi
-          [[ "$TIZ_REF" =~ ^[A-Za-z0-9._/-]+$ ]] || fail "not a valid ti-zephyr branch or tag: '${TIZ_REF}'"
+          [[ -z "$TIZ_REF" || "$TIZ_REF" =~ ^[A-Za-z0-9._/-]+$ ]] || fail "not a valid ti-zephyr branch or tag: '${TIZ_REF}'"
+          [[ "$IGNORE" =~ ^[a-z0-9_\ ]*$ ]] || fail "ignore list: only board names, comma or space separated"
+          [[ "${IN_INSTALLERS:-}" =~ ^[a-z0-9=\ ]*$ ]] || fail "installer_builds: soc=number, space separated"
           Z_NEXT="${IN_NEXT:-$NEXT_BRANCH}"
           if [[ -z "$Z_COMMIT" ]]; then
             # Manual run: the tested zephyr commit is the one the zephyr tag is on.
@@ -1708,306 +1687,91 @@ jobs:
               fi
             fi
           fi
-          echo "snapshot ${TAG}: nightly run ${RUN_TAG} (${RUN_TYPE}), installers from ti-zephyr ${TIZ_REF}, publish DRY_RUN=${DRY}"
+          echo "snapshot ${TAG}: nightly run ${RUN_TAG} (${RUN_TYPE}), publish DRY_RUN=${DRY}"
           { echo "### CI/CD snapshot \`${TAG}\`"; echo
-            echo "Started by: ${WHO}. Test reports: nightly run \`${RUN_TAG}\`. Installers built from ti-zephyr \`${TIZ_REF}\`."
-            [[ "$TIZ_REF" != "$TAG" ]] && echo "**Note:** the installers are built from ti-zephyr \`${TIZ_REF}\`, not from the tag, so they may not match the tested commits."
-            [[ "$DRY" == "true" ]] && echo "DRY RUN: the publish job runs with DRY_RUN=true and publishes nothing."
+            echo "Started by: ${WHO}. Test reports: nightly run \`${RUN_TAG}\`. Installers built from ti-zephyr \`${TIZ_REF:-$TAG}\`."
+            echo "Done by the Jenkins job \`${SNAPSHOT_JOB##*/}\`: it builds the installers, writes snapshot.json, copies it next to the test reports and starts the publish job."
             echo; } >> "$SUM"
 
-          # ---- The board table -------------------------------------------------
-          B_RES=(); B_DIR=(); B_NAME=(); B_FAM=(); FAMS=(); declare -A FAM_JOB
-          while read -r r d n f j _; do
-            [[ -z "${r:-}" || "$r" == \#* ]] && continue
-            for v in "$r" "$d" "$n" "$f" "$j"; do
-              [[ "$v" =~ ^[A-Za-z0-9_.-]+$ ]] || fail "SNAPSHOT_BOARDS: bad value '${v}'"
-            done
-            B_RES+=("$r"); B_DIR+=("$d"); B_NAME+=("$n"); B_FAM+=("$f")
-            if [[ -z "${FAM_JOB[$f]:-}" ]]; then FAM_JOB[$f]="$j"; FAMS+=("$f")
-            elif [[ "${FAM_JOB[$f]}" != "$j" ]]; then fail "SNAPSHOT_BOARDS: family ${f} has two installer jobs"; fi
-          done <<< "${SNAPSHOT_BOARDS:-}"
-          [[ ${#B_RES[@]} -gt 0 ]] || fail "SNAPSHOT_BOARDS is empty"
-          [[ -n "${INSTALLER_FILES_URL:-}" && -n "${REPORTS_URL:-}" ]] \
-            || fail "the installer and report server addresses are not set (secrets SNAPSHOT_INSTALLER_URL, SNAPSHOT_REPORTS_URL)"
-          [[ -n "${UPLOAD_HOST:-}" && -n "${UPLOAD_DIR:-}" ]] \
-            || fail "where to copy snapshot.json is not set (secrets SNAPSHOT_UPLOAD_HOST, SNAPSHOT_UPLOAD_DIR)"
-          [[ "$UPLOAD_HOST" == "local" || "$UPLOAD_HOST" =~ ^[A-Za-z0-9._-]+@[A-Za-z0-9.-]+$ ]] \
-            || fail "SNAPSHOT_UPLOAD_HOST must be user@host or local"
-          [[ "$UPLOAD_DIR" =~ ^/[A-Za-z0-9._@/-]+$ ]] || fail "SNAPSHOT_UPLOAD_DIR must be an absolute folder path"
-          for x in "$INSTALLER_FILES_URL" "$REPORTS_URL"; do
-            h="${x#*://}"; h="${h%%/*}"; echo "::add-mask::$x"; echo "::add-mask::$h"; echo "::add-mask::${h%%:*}"
+          # ---- Jenkins ------------------------------------------------------------
+          if   [[ -n "${SECRET_URL:-}"  ]]; then URL="$SECRET_URL"
+          elif [[ -n "${JENKINS_URL:-}" ]]; then URL="$JENKINS_URL"
+          else fail "no Jenkins address (secret JENKINS_URL)"
+          fi
+          URL="${URL%/}"
+          H="${URL#*://}"; H="${H%%/*}"; H="${H%%:*}"
+          echo "::add-mask::$URL"; echo "::add-mask::$H"
+          JOPTS="--noproxy $H"
+          if [[ -n "${JENKINS_USER:-}" && -n "${JENKINS_TOKEN:-}" ]]; then
+            NETRC=$(mktemp); chmod 600 "$NETRC"; trap 'rm -f "$NETRC"' EXIT
+            printf 'machine %s login %s password %s\n' "$H" "$JENKINS_USER" "$JENKINS_TOKEN" > "$NETRC"
+            JOPTS="$JOPTS --netrc-file $NETRC"
+          fi
+          JOB_PATH="job/${SNAPSHOT_JOB//\//\/job\/}"; JOB_SHORT="${SNAPSHOT_JOB##*/}"
+          curl -sf $JOPTS -o /dev/null "${URL}/api/json" || fail "cannot reach Jenkins, or its user/token is wrong (secrets JENKINS_*)"
+          # The job must have every parameter this run sets: an older or wrong
+          # job would quietly do something else.
+          PN=$(curl -sf $JOPTS "${URL}/${JOB_PATH}/api/json?tree=property%5BparameterDefinitions%5Bname%5D%5D" \
+                 | jq -r '.property[]?.parameterDefinitions[]?.name' 2>/dev/null || true)
+          [[ -n "$PN" ]] || fail "the Jenkins job ${SNAPSHOT_JOB} is not there (or this Jenkins user cannot see it)"
+          for p in SNAPSHOT_TAG TI_ZEPHYR_REF RUN_TAG RUN_TYPE IGNORE_BOARDS INSTALLER_BUILDS DRY_RUN; do
+            grep -qx "$p" <<< "$PN" || fail "the Jenkins job ${SNAPSHOT_JOB} has no ${p} parameter: put the current Zephyr_CICD_Snapshot.Jenkinsfile in it"
           done
-          for x in "$UPLOAD_DIR" "${UPLOAD_HOST#*@}" "$UPLOAD_HOST"; do [[ "$x" == local ]] || echo "::add-mask::$x"; done
 
-          # ---- Both Jenkins servers ----------------------------------------------
-          [[ -n "${ZSOD_URL:-}" && -n "${ZSOD_USER:-}" && -n "${ZSOD_TOKEN:-}" ]] \
-            || fail "the zsod Jenkins is not set up (secrets ZSOD_JENKINS_URL, ZSOD_JENKINS_USER, ZSOD_JENKINS_TOKEN)"
-          NETRC=$(mktemp); chmod 600 "$NETRC"; trap 'rm -f "$NETRC"' EXIT
-          host_of() { local h="${1#*://}"; h="${h%%/*}"; echo "${h%%:*}"; }
-          ZB="${ZSOD_URL%/}"; ZH=$(host_of "$ZB")
-          for x in "$ZB" "$ZH"; do echo "::add-mask::$x"; done
-          printf 'machine %s login %s password %s\n' "$ZH" "$ZSOD_USER" "$ZSOD_TOKEN" > "$NETRC"
-          ZO="--noproxy $ZH --netrc-file $NETRC"
-          WO=(--noproxy '*')                      # the installer and reports servers (internal, no login)
-          jpath() { echo "job/${1//\//\/job\/}"; }
-
-          # Start a job; prints its queue item address.
-          jk_start() {   # base curl-options job name=value...
-            local BASE="$1" OPTS="$2" JOB="$3" JAR HDR CR F C CODE Q kv
-            shift 3
-            local ARGS=()
-            for kv in "$@"; do ARGS+=(--data-urlencode "$kv"); done
-            JAR=$(mktemp); HDR=$(mktemp)
-            CR=$(curl -sf $OPTS -c "$JAR" "${BASE}/crumbIssuer/api/json" || true)
-            F=$(echo "$CR" | jq -r '.crumbRequestField // empty' 2>/dev/null || true)
-            C=$(echo "$CR" | jq -r '.crumb // empty' 2>/dev/null || true)
-            CODE=$(curl -s $OPTS -b "$JAR" -c "$JAR" -D "$HDR" -o /dev/null -w '%{http_code}' -X POST \
-                     ${F:+-H "$F: $C"} "${ARGS[@]}" "${BASE}/$(jpath "$JOB")/buildWithParameters" || true)
-            Q=$(grep -i '^location:' "$HDR" | grep -oE 'queue/item/[0-9]+' | head -n 1 || true)
-            rm -f "$JAR" "$HDR"
-            if [[ "$CODE" != "201" || -z "$Q" ]]; then echo "could not start ${JOB} (HTTP ${CODE})" >&2; return 1; fi
-            echo "${BASE}/${Q}"
-          }
-          # The build a queue item became: a number, empty = still waiting, X = cancelled.
-          jk_queued() {   # curl-options queue-address
-            local J
-            J=$(curl -sf $1 "${2}/api/json" || true)
-            [[ -n "$J" ]] || { echo ""; return; }
-            if [[ "$(echo "$J" | jq -r '.cancelled // false')" == "true" ]]; then echo "X"; return; fi
-            echo "$J" | jq -r '.executable.number // empty'
-          }
-          # RUNNING while it runs, then its result (SUCCESS, FAILURE, ...); ? = unreadable.
-          jk_state() {   # base curl-options job number
-            local J
-            J=$(curl -sf $2 "${1}/$(jpath "$3")/${4}/api/json?tree=building,result" || true)
-            [[ -n "$J" ]] || { echo "?"; return; }
-            if [[ "$(echo "$J" | jq -r '.building')" == "true" ]]; then echo "RUNNING"; else echo "$J" | jq -r '.result // "?"'; fi
-          }
-          jk_params() {   # base curl-options job -> its parameter names, one per line
-            curl -sf $2 "${1}/$(jpath "$3")/api/json?tree=property%5BparameterDefinitions%5Bname%5D%5D" \
-              | jq -r '.property[]?.parameterDefinitions[]?.name' 2>/dev/null || true
-          }
-          # Waits for one job started with jk_start; prints build-number result.
-          jk_run() {   # base curl-options job minutes name=value...
-            local BASE="$1" OPTS="$2" JOB="$3" MIN="$4" Q N="" S END
-            shift 4
-            Q=$(jk_start "$BASE" "$OPTS" "$JOB" "$@") || return 1
-            END=$(( $(date +%s) + MIN * 60 ))
-            while (( $(date +%s) < END )); do
-              if [[ -z "$N" ]]; then
-                N=$(jk_queued "$OPTS" "$Q")
-                [[ "$N" == "X" ]] && { echo "- cancelled"; return 0; }
-              fi
-              if [[ -n "$N" ]]; then
-                S=$(jk_state "$BASE" "$OPTS" "$JOB" "$N")
-                if [[ "$S" != "RUNNING" && "$S" != "?" ]]; then echo "$N $S"; return 0; fi
-              fi
-              sleep 15
-            done
-            echo "${N:--} TIMEOUT"
-          }
-
-          curl -sf $ZO -o /dev/null "${ZB}/api/json" \
-            || fail "cannot reach the zsod Jenkins, or its user/token is wrong (secrets ZSOD_JENKINS_*)"
-
-          # A job that does not have the parameters we set would quietly do
-          # something else (build next, or publish for real): refuse instead.
-          has_param() { grep -qx "$1" <<< "$2"; }
-          declare -A NEED_JOB
-          for f in "${FAMS[@]}"; do NEED_JOB[${FAM_JOB[$f]}]=1; done
-          if [[ -z "${IN_INSTALLERS:-}" ]]; then
-            for j in "${!NEED_JOB[@]}"; do
-              PN=$(jk_params "$ZB" "$ZO" "$j")
-              has_param TI_ZEPHYR_BRANCH "$PN" || fail "installer job ${j} not found, or it has no TI_ZEPHYR_BRANCH parameter"
-            done
-          fi
-          PN=$(jk_params "$ZB" "$ZO" "$SNAPSHOT_PUBLISH_JOB")
-          has_param SNAPSHOT_JSON "$PN" || fail "publish job ${SNAPSHOT_PUBLISH_JOB} not found, or it has no SNAPSHOT_JSON parameter"
-          if [[ "$DRY" == "true" ]]; then
-            has_param DRY_RUN "$PN" || fail "publish job ${SNAPSHOT_PUBLISH_JOB} has no DRY_RUN parameter, so a dry run is not possible"
-          fi
-          # The runner must be able to copy snapshot.json: checked before any installer starts.
-          SSHO=(-o BatchMode=yes -o ConnectTimeout=20)
-          if [[ "$UPLOAD_HOST" != "local" ]]; then
-            ssh "${SSHO[@]}" "$UPLOAD_HOST" true \
-              || fail "the runner cannot ssh to SNAPSHOT_UPLOAD_HOST (its ssh key must be allowed there, and the host known)"
+          # zephyr in an installer comes from ti-zephyr's west.yml, a branch:
+          # see now whether that branch has moved past the tested commit.
+          if [[ -z "${IN_INSTALLERS:-}" && "$Z_COMMIT" =~ ^[0-9a-f]{40}$ ]]; then
+            ZST=$(curl -sf -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/vnd.github+json" \
+                    "https://api.github.com/repos/${REPO}/compare/${Z_COMMIT}...${Z_NEXT}" | jq -r '"\(.status) \(.ahead_by)"' || echo "unknown 0")
+            case "${ZST%% *}" in
+              identical) echo "zephyr: \`${Z_NEXT}\` is still at the tested commit \`${Z_COMMIT:0:12}\`, so the installers have exactly the tested zephyr." >> "$SUM" ;;
+              ahead)     echo "**zephyr: \`${Z_NEXT}\` has ${ZST##* } commit(s) newer than the tested \`${Z_COMMIT:0:12}\`; the installers may include them** (their zephyr comes from ti-zephyr's west.yml, a branch)." >> "$SUM" ;;
+              *)         echo "zephyr: could not compare \`${Z_NEXT}\` with the tested commit (\`${ZST}\`)." >> "$SUM" ;;
+            esac
           fi
 
-          # ---- The nightly's test reports (checked before any installer starts) ---
-          declare -A HAVE_FAM; KEEP=(); LEFT_OUT=""
-          for i in "${!B_RES[@]}"; do
-            U="${REPORTS_URL%/}/${RUN_TYPE}/${RUN_TAG}/${B_DIR[$i]}"
-            if curl -sf -r 0-0 "${WO[@]}" -o /dev/null "${U}/report.html" && curl -sf -r 0-0 "${WO[@]}" -o /dev/null "${U}/log.html"; then
-              KEEP+=("$i"); HAVE_FAM[${B_FAM[$i]}]=1
-              echo "reports of ${B_NAME[$i]}: found"
-            elif ignored "${B_RES[$i]}"; then
-              LEFT_OUT="${LEFT_OUT} ${B_NAME[$i]}"
-              echo "reports of ${B_NAME[$i]}: missing, left out (ignore list)"
-            else
-              fail "the nightly has no report.html/log.html for ${B_NAME[$i]} (\`${RUN_TYPE}/${RUN_TAG}/${B_DIR[$i]}/\` on the reports server)"
+          # ---- Start the Jenkins job and wait for it -------------------------------
+          JAR=$(mktemp); HDR=$(mktemp)
+          CR=$(curl -sf $JOPTS -c "$JAR" "${URL}/crumbIssuer/api/json" || true)
+          F=$(echo "$CR" | jq -r '.crumbRequestField // empty' 2>/dev/null || true)
+          C=$(echo "$CR" | jq -r '.crumb // empty' 2>/dev/null || true)
+          CODE=$(curl -s $JOPTS -b "$JAR" -c "$JAR" -D "$HDR" -o /dev/null -w '%{http_code}' -X POST ${F:+-H "$F: $C"} \
+                   --data-urlencode "SNAPSHOT_TAG=${TAG}" --data-urlencode "TI_ZEPHYR_REF=${TIZ_REF}" \
+                   --data-urlencode "RUN_TAG=${RUN_TAG}" --data-urlencode "RUN_TYPE=${RUN_TYPE}" \
+                   --data-urlencode "IGNORE_BOARDS=${IGNORE}" --data-urlencode "INSTALLER_BUILDS=${IN_INSTALLERS:-}" \
+                   --data-urlencode "DRY_RUN=${DRY}" --data-urlencode "CHECK_ONLY=false" \
+                   "${URL}/${JOB_PATH}/buildWithParameters" || true)
+          Q=$(grep -i '^location:' "$HDR" | grep -oE 'queue/item/[0-9]+' | head -n 1 || true)
+          rm -f "$JAR" "$HDR"
+          [[ "$CODE" == "201" && -n "$Q" ]] || fail "Jenkins refused to start ${SNAPSHOT_JOB} (HTTP ${CODE}); the Jenkins user needs Job/Build on it"
+          echo "started ${JOB_SHORT}"
+          N=""; RES=""; LAST=0
+          END=$(( $(date +%s) + SNAPSHOT_WAIT_MINUTES * 60 ))
+          while (( $(date +%s) < END )); do
+            if [[ -z "$N" ]]; then
+              QJ=$(curl -sf $JOPTS "${URL}/${Q}/api/json" || true)
+              if [[ "$(echo "$QJ" | jq -r '.cancelled // false' 2>/dev/null)" == "true" ]]; then RES=CANCELLED; break; fi
+              N=$(echo "$QJ" | jq -r '.executable.number // empty' 2>/dev/null || true)
             fi
-          done
-          [[ ${#KEEP[@]} -gt 0 ]] || fail "no board has test reports in ${RUN_TAG}"
-          [[ -n "$LEFT_OUT" ]] && echo "Left out (no reports, on the ignore list):${LEFT_OUT}." >> "$SUM"
-          USE_FAMS=()
-          for f in "${FAMS[@]}"; do [[ -n "${HAVE_FAM[$f]:-}" ]] && USE_FAMS+=("$f"); done
-
-          # ---- Installers ---------------------------------------------------------
-          declare -A IB IR
-          soc_of() { local s="${1#zsod_}"; echo "${s%_zephyr_sdk}"; }
-          if [[ -n "${IN_INSTALLERS:-}" ]]; then
-            # Finished builds given by hand (manual run): soc=number ...
-            declare -A GIVEN
-            for kv in $IN_INSTALLERS; do
-              [[ "$kv" =~ ^([a-z0-9]+)=([0-9]+)$ ]] || fail "installer_builds: '${kv}' is not soc=number"
-              GIVEN[${BASH_REMATCH[1]}]="${BASH_REMATCH[2]}"
-            done
-            for f in "${USE_FAMS[@]}"; do
-              j="${FAM_JOB[$f]}"; s=$(soc_of "$j")
-              [[ -n "${GIVEN[$s]:-}" ]] || fail "installer_builds has no build for ${s}"
-              IB[$f]="${GIVEN[$s]}"; IR[$f]=$(jk_state "$ZB" "$ZO" "$j" "${IB[$f]}")
-            done
-            echo "Installers: the builds given in installer_builds." >> "$SUM"
-          else
-            declare -A QU
-            for f in "${USE_FAMS[@]}"; do
-              j="${FAM_JOB[$f]}"
-              QU[$f]=$(jk_start "$ZB" "$ZO" "$j" "TI_ZEPHYR_BRANCH=${TIZ_REF}") || fail "could not start the installer job ${j}"
-              echo "started ${j} with TI_ZEPHYR_BRANCH=${TIZ_REF}"
-            done
-            STARTED_AT=$(date -u +%H:%M)
-            # zephyr in an installer comes from ti-zephyr's west.yml, a branch:
-            # see now whether that branch has moved past the tested commit.
-            ZNOTE=""
-            if [[ "$Z_COMMIT" =~ ^[0-9a-f]{40}$ ]]; then
-              ZST=$(curl -sf -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/vnd.github+json" \
-                      "https://api.github.com/repos/${REPO}/compare/${Z_COMMIT}...${Z_NEXT}" | jq -r '"\(.status) \(.ahead_by)"' || echo "unknown 0")
-              case "${ZST%% *}" in
-                identical) ZNOTE="zephyr: \`${Z_NEXT}\` is still at the tested commit \`${Z_COMMIT:0:12}\`, so the installers have exactly the tested zephyr." ;;
-                ahead)     ZNOTE="**zephyr: \`${Z_NEXT}\` has ${ZST##* } commit(s) newer than the tested \`${Z_COMMIT:0:12}\`; the installers may include them** (their zephyr comes from ti-zephyr's west.yml, a branch)." ;;
-                *)         ZNOTE="zephyr: could not compare \`${Z_NEXT}\` with the tested commit (\`${ZST}\`)." ;;
-              esac
+            if [[ -n "$N" ]]; then
+              BJ=$(curl -sf $JOPTS "${URL}/${JOB_PATH}/${N}/api/json?tree=building,result" || true)
+              if [[ -n "$BJ" && "$(echo "$BJ" | jq -r '.building')" == "false" ]]; then RES=$(echo "$BJ" | jq -r '.result // "?"'); break; fi
             fi
-            [[ -n "$ZNOTE" ]] && echo "$ZNOTE" >> "$SUM"
-            END=$(( $(date +%s) + INSTALLER_WAIT_MINUTES * 60 )); LAST=0
-            while :; do
-              PENDING=0
-              for f in "${USE_FAMS[@]}"; do
-                [[ -n "${IR[$f]:-}" ]] && continue
-                if [[ -z "${IB[$f]:-}" ]]; then
-                  n=$(jk_queued "$ZO" "${QU[$f]}")
-                  if [[ "$n" == "X" ]]; then IR[$f]=CANCELLED; continue; fi
-                  [[ -n "$n" ]] && IB[$f]="$n"
-                fi
-                if [[ -n "${IB[$f]:-}" ]]; then
-                  st=$(jk_state "$ZB" "$ZO" "${FAM_JOB[$f]}" "${IB[$f]}")
-                  if [[ "$st" != "RUNNING" && "$st" != "?" ]]; then IR[$f]="$st"; echo "${FAM_JOB[$f]} #${IB[$f]}: $st"; continue; fi
-                fi
-                PENDING=$((PENDING + 1))
-              done
-              (( PENDING == 0 )) && break
-              if (( $(date +%s) >= END )); then
-                for f in "${USE_FAMS[@]}"; do [[ -n "${IR[$f]:-}" ]] || IR[$f]="NOT FINISHED in ${INSTALLER_WAIT_MINUTES} min"; done
-                break
-              fi
-              if (( $(date +%s) - LAST >= 120 )); then
-                LAST=$(date +%s); echo "waiting for ${PENDING} installer build(s) (started ${STARTED_AT} UTC)..."
-              fi
-              sleep 30
-            done
-          fi
-          BADI=""
-          for f in "${USE_FAMS[@]}"; do
-            [[ "${IR[$f]}" == "SUCCESS" ]] || BADI="${BADI}, ${f} (${FAM_JOB[$f]} #${IB[$f]:-?}: ${IR[$f]})"
-          done
-          if [[ -n "$BADI" ]]; then
-            { echo "Installer builds that did not succeed: ${BADI#, }."
-              echo "Fix them, then run the workflow by hand with snapshot_tag \`${TAG}\` (installer_builds can reuse the builds that passed)."; } >> "$SUM"
-            fail "an installer build did not succeed: ${BADI#, }"
-          fi
-
-          # The installer file of each build.
-          declare -A IP IFILE
-          for f in "${USE_FAMS[@]}"; do
-            D="${INSTALLER_FILES_URL%/}/${FAM_JOB[$f]}/${IB[$f]}/output/"
-            FILES=$(curl -sf "${WO[@]}" "$D" | grep -oE 'href="[^"/]*-linux-x64-installer\.run"' | sed 's/^href="//; s/"$//' | sort -u || true)
-            [[ $(echo "$FILES" | grep -c . || true) -eq 1 ]] \
-              || fail "expected one *-linux-x64-installer.run in ${FAM_JOB[$f]} #${IB[$f]} output, found: $(echo "${FILES:-none}" | paste -sd" " -)"
-            IP[$f]="${D}${FILES}"; IFILE[$f]="$FILES"
-            echo "installer ${f}: ${FAM_JOB[$f]} #${IB[$f]} ${FILES}"
-          done
-
-          # ---- snapshot.json ------------------------------------------------------
-          JSON="$RUNNER_TEMP/snapshot.json"
-          {
-            for f in "${USE_FAMS[@]}"; do printf 'F\t%s\t%s\n' "$f" "${IP[$f]}"; done
-            for i in "${KEEP[@]}"; do
-              U="${REPORTS_URL%/}/${RUN_TYPE}/${RUN_TAG}/${B_DIR[$i]}"
-              printf 'B\t%s\t%s\t%s\t%s\n' "${B_FAM[$i]}" "${B_NAME[$i]}" "${U}/report.html" "${U}/log.html"
-            done
-          } > "$RUNNER_TEMP/snapshot.tsv"
-          # jq builds it (the runner already needs jq; no python on the runner).
-          jq -Rn --arg name "$TAG" '
-            [inputs | split("\t")] as $rows
-            | {snapshot_name: $name,
-               families: [ $rows[] | select(.[0] == "F") | . as $f
-                 | {soc_family: $f[1], installer_path: $f[2],
-                    boards: [ $rows[] | select(.[0] == "B" and .[1] == $f[1])
-                              | {board: .[2], report_html: .[3], log_html: .[4]} ]} ]}' \
-            < "$RUNNER_TEMP/snapshot.tsv" > "$JSON" || fail "could not write snapshot.json"
-          echo "snapshot.json written: ${#USE_FAMS[@]} families, ${#KEEP[@]} boards"
-          { echo; echo "| SoC family | Installer build | Installer file | Boards (reports from \`${RUN_TAG}\`) |"
-            echo "|---|---|---|---|"
-            for f in "${USE_FAMS[@]}"; do
-              BL=""; for i in "${KEEP[@]}"; do [[ "${B_FAM[$i]}" == "$f" ]] && BL="${BL}, ${B_NAME[$i]}"; done
-              echo "| ${f} | ${FAM_JOB[$f]} #${IB[$f]} | \`${IFILE[$f]}\` | ${BL#, } |"
-            done; echo; } >> "$SUM"
-
-          # Put it on the reports web server, next to the nightly's run results,
-          # the same way the board jobs copy theirs.
-          UDIR="${UPLOAD_DIR%/}/${RUN_TYPE}/${RUN_TAG}"
-          if [[ "$UPLOAD_HOST" == "local" ]]; then
-            if ! { mkdir -p "$UDIR" && cp "$JSON" "${UDIR}/snapshot.json"; }; then
-              fail "could not copy snapshot.json into SNAPSHOT_UPLOAD_DIR"
+            if (( $(date +%s) - LAST >= 300 )); then
+              LAST=$(date +%s); echo "${JOB_SHORT} ${N:+#$N }is ${N:+running}${N:-waiting in the Jenkins queue}..."
             fi
-          else
-            # The folder name is checked above and expanded here, before it is sent.
-            # shellcheck disable=SC2029
-            if ! { ssh "${SSHO[@]}" "$UPLOAD_HOST" "mkdir -p '${UDIR}'" \
-                   && scp -q "${SSHO[@]}" "$JSON" "${UPLOAD_HOST}:${UDIR}/snapshot.json"; }; then
-              fail "could not copy snapshot.json to SNAPSHOT_UPLOAD_HOST"
-            fi
-          fi
-          # Its link must serve exactly this file before the publish job is told about it.
-          JURL="${REPORTS_URL%/}/${RUN_TYPE}/${RUN_TAG}/snapshot.json"
-          SERVED="$RUNNER_TEMP/snapshot.served.json"; OKJ=""
-          for _ in 1 2 3 4 5 6; do
-            if curl -sf "${WO[@]}" -o "$SERVED" "$JURL" && cmp -s "$SERVED" "$JSON"; then OKJ=1; break; fi
-            sleep 10
+            sleep 30
           done
-          [[ -n "$OKJ" ]] || fail "the reports server does not serve the copied snapshot.json (SNAPSHOT_UPLOAD_DIR and SNAPSHOT_REPORTS_URL must be the same folder)"
-          echo "snapshot.json copied next to the nightly's run results"
-          echo "snapshot.json: copied to the reports server, next to the nightly's run results." >> "$SUM"
+          [[ -n "$RES" ]] || RES="NOT FINISHED in ${SNAPSHOT_WAIT_MINUTES} min"
 
-          # ---- Publish ------------------------------------------------------------
-          PARAMS=("SNAPSHOT_JSON=${JURL}")
-          has_param DRY_RUN "$(jk_params "$ZB" "$ZO" "$SNAPSHOT_PUBLISH_JOB")" && PARAMS+=("DRY_RUN=${DRY}")
-          R=$(jk_run "$ZB" "$ZO" "$SNAPSHOT_PUBLISH_JOB" "$PUBLISH_WAIT_MINUTES" "${PARAMS[@]}") \
-            || fail "could not start ${SNAPSHOT_PUBLISH_JOB}"
-          PCON=$(curl -sf $ZO "${ZB}/$(jpath "$SNAPSHOT_PUBLISH_JOB")/${R%% *}/consoleText" || true)
-          { echo; echo "Publish job ${SNAPSHOT_PUBLISH_JOB} #${R%% *}: **${R##* }**"
-            echo '```'
-            echo "$PCON" | grep -E '^(.{0,12} )?(Added |Installer: |Home page: |No site|DRY)' | sed -E 's/^[0-9:]{8} //' | head -n 40 | nolinks || true
-            echo '```'; } >> "$SUM"
-          [[ "${R##* }" == "SUCCESS" ]] || fail "${SNAPSHOT_PUBLISH_JOB} #${R%% *}: ${R##* }"
-          HOME_URL=$(echo "$PCON" | grep -oE 'Home page: http[^[:space:]]+' | head -n 1 | awk '{print $3}' || true)
-          if [[ "$DRY" == "true" ]]; then
-            echo "DRY RUN finished: nothing was published."
-            echo "**Dry run finished:** nothing was published. Check snapshot.json and the publish job's output above." >> "$SUM"
-          else
-            echo "Snapshot ${TAG} published"
-            echo "**Published.** See the CI/CD Snapshots home page${HOME_URL:+ (its link is in ${SNAPSHOT_PUBLISH_JOB} #${R%% *})}." >> "$SUM"
-          fi
+          # Its SNAPSHOT-SUMMARY lines are the details (it writes no address in them).
+          CON=""
+          [[ -n "$N" ]] && CON=$(curl -sf $JOPTS "${URL}/${JOB_PATH}/${N}/consoleText" || true)
+          echo "$CON" | grep -a 'SNAPSHOT-SUMMARY:' | sed -E 's/^.*SNAPSHOT-SUMMARY: ?//' | head -n 200 | nolinks >> "$SUM" || true
+          { echo; echo "Jenkins job \`${JOB_SHORT}\` #${N:-?}: **${RES}**"; } >> "$SUM"
+          echo "${JOB_SHORT} #${N:-?}: ${RES}"
+          [[ "$RES" == "SUCCESS" ]] || { echo "ERROR: ${JOB_SHORT} #${N:-?}: ${RES} (its console in Jenkins has the details)"; exit 1; }
+          if [[ "$DRY" == "true" ]]; then echo "DRY RUN finished: nothing was published."; else echo "Snapshot ${TAG} published"; fi
 
   rerun-approved:
     name: Re-run board tests approved late
