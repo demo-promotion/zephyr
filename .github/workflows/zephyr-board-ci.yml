@@ -1164,6 +1164,8 @@ jobs:
     steps:
       # A token for every repository the App is installed on (zephyr and
       # ti-zephyr only). It lasts at most 1 hour and is revoked when the job ends.
+      # It asks for Contents write: an App that does not have it fails here,
+      # with GitHub's reason, before anything is read or pushed.
       - name: Get a token from the promotion GitHub App
         id: app
         if: env.PROMO_APP_CLIENT_ID != ''
@@ -1174,12 +1176,14 @@ jobs:
           client-id: ${{ secrets.PROMOTION_APP_CLIENT_ID }}
           private-key: ${{ secrets.PROMOTION_APP_KEY }}
           owner: ${{ github.repository_owner }}
+          permission-contents: write
 
       - name: Find the newest all-green nightly and fast-forward both mains
         id: promote
         shell: bash
         env:
           PROMO_TOKEN: ${{ steps.app.outputs.token }}
+          PROMO_TOKEN_FROM_APP: 'true'          # write access was checked when the token was made
         run: |
           set -euo pipefail
 
@@ -1456,9 +1460,13 @@ jobs:
                 ST[$NAME]=fail; WHY[$NAME]="no token with write access (set up the promotion GitHub App: secrets PROMOTION_APP_CLIENT_ID and PROMOTION_APP_KEY)"; return
               fi
               # A token that says it cannot push would fail half-way; find out now.
-              P=$(gh_get "$PTOK" "${API}" | jq -r 'if has("permissions") then (.permissions.push|tostring) else "unknown" end' || echo "unreadable")
-              if [[ "$P" == "false" || "$P" == "unreadable" ]]; then
-                ST[$NAME]=fail; WHY[$NAME]="the token cannot push to this repository (\`${P}\`)"; return
+              # (Not for the App's token: the repository's "push" field does not
+              # show an App's access, and the token was made with Contents write.)
+              if [[ "${PROMO_TOKEN_FROM_APP:-}" != "true" ]]; then
+                P=$(gh_get "$PTOK" "${API}" | jq -r 'if has("permissions") then (.permissions.push|tostring) else "unknown" end' || echo "unreadable")
+                if [[ "$P" == "false" || "$P" == "unreadable" ]]; then
+                  ST[$NAME]=fail; WHY[$NAME]="the token cannot push to this repository (\`${P}\`)"; return
+                fi
               fi
             fi
             ST[$NAME]=push
