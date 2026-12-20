@@ -2,8 +2,10 @@ name: Zephyr board CI
 
 # A pull request  -> Jenkins runs the Robot system tests on the boards, and the
 #                    result comes back as a check and a comment on the PR.
-# Monday 06:00 IST -> fast-forward the stable branch to the newest commit that
-#                    passed on every required board, and tag it.
+# Monday 06:00 IST -> fast-forward the main branches of zephyr and ti-zephyr to
+#                    the newest commits that passed together on every required
+#                    board, tag both as cicd.<version>.<nightly time>, and then
+#                    publish that CI/CD snapshot (installers and test reports).
 # Every 30 minutes -> re-run the board tests of pull requests whose other
 #                    checks were approved after the approval wait ran out.
 
@@ -18,9 +20,41 @@ on:
   workflow_dispatch:
     inputs:
       dry_run:
-        description: 'Promotion: report what would be pushed, push nothing'
+        description: 'Dry run: the promotion pushes nothing; a snapshot-only run publishes nothing'
         type: boolean
         default: true
+      zephyr_next_branch:
+        description: 'Promotion: zephyr branch to promote from (empty = NEXT_BRANCH)'
+        type: string
+        default: ''
+      zephyr_main_branch:
+        description: 'Promotion: zephyr branch to fast-forward (empty = MAIN_BRANCH)'
+        type: string
+        default: ''
+      ti_zephyr_next_branch:
+        description: 'Promotion: ti-zephyr branch to promote from (empty = TIZ_NEXT_BRANCH)'
+        type: string
+        default: ''
+      ti_zephyr_main_branch:
+        description: 'Promotion: ti-zephyr branch to fast-forward (empty = TIZ_MAIN_BRANCH)'
+        type: string
+        default: ''
+      ignore_boards:
+        description: 'Promotion: boards not checked, for example am62l (empty = the PROMOTION_IGNORE_BOARDS variable, none = check every board)'
+        type: string
+        default: ''
+      snapshot_tag:
+        description: 'Snapshot only (no promotion): publish the snapshot of this promotion tag, for example cicd.v4.4.0.202612141940'
+        type: string
+        default: ''
+      snapshot_ti_zephyr_ref:
+        description: 'Snapshot only: ti-zephyr branch or tag the installers build (empty = snapshot_tag)'
+        type: string
+        default: ''
+      installer_builds:
+        description: 'Snapshot only: use these finished installer builds instead of starting new ones, for example mspm0=51 mspm33=48 am13e2x=49 am62l=47'
+        type: string
+        default: ''
 
 env:
   # The Jenkins pipeline job that drives the boards, as a path from the root.
@@ -33,10 +67,55 @@ env:
   # Weekly promotion. While 'false' the job still runs and reports what it
   # would push, but pushes nothing. Turn on only once every board in
   # REQUIRED_NIGHTLY_BOARDS reports a real pass rate and exits on it.
-  PROMOTION_ENABLED: 'false'
+  PROMOTION_ENABLED: 'true'
 
-  # Tag each successful promotion as <main branch>-<UTC date>.
+  # Tag both repositories at each promotion as cicd.<version>.<time>: the
+  # version from the zephyr main branch name (v4.4.0-ti -> v4.4.0, or
+  # SNAPSHOT_VERSION when set) and the time from the promoted nightly's run tag
+  # (cicd_zephyr_202612141940 -> cicd.v4.4.0.202612141940). The same name is the
+  # CI/CD snapshot's name, and the installers are built from this tag.
   TAG_PROMOTIONS: 'true'
+  SNAPSHOT_VERSION: ''
+
+  # Boards the weekly promotion does not check, for a board with a known
+  # problem. Set in Settings -> Secrets and variables -> Actions -> Variables
+  # -> PROMOTION_IGNORE_BOARDS (names as in the nightly's BOARD_RESULT lines,
+  # comma or space separated, for example: am62l). Every other board must
+  # still pass, and a nightly is used only if the ignored boards are its only
+  # failure. The run summary and the tags name the ignored boards.
+  # Not set or empty = every board must pass.
+  PROMOTION_IGNORE_BOARDS: ${{ vars.PROMOTION_IGNORE_BOARDS }}
+
+  # CI/CD snapshot, after each promotion that moved a main branch (job
+  # "snapshot"): build the SDK installers from the new tag on the zsod Jenkins,
+  # write snapshot.json, and start the job that publishes the CI/CD Snapshots
+  # pages. While SNAPSHOT_ENABLED is not 'true' nothing is started. While
+  # SNAPSHOT_DRY_RUN is 'true' the publish job runs with DRY_RUN and publishes
+  # nothing. A manual run with snapshot_tag follows its own dry_run box.
+  SNAPSHOT_ENABLED: 'true'
+  SNAPSHOT_DRY_RUN: 'false'
+  SNAPSHOT_PUBLISH_JOB: 'zsod_utils_publish_cicd_snapshot'        # on the zsod Jenkins
+  INSTALLER_WAIT_MINUTES: '120'                                    # an installer build normally takes 30-40 minutes
+  # The installer and test report servers are internal, so their addresses are
+  # secrets (kept out of this public file and hidden in the logs):
+  #   SNAPSHOT_INSTALLER_URL  <job>/<build>/output/*-linux-x64-installer.run is under it
+  #   SNAPSHOT_REPORTS_URL    <NIGHTLY|DEV>/<run tag>/<board folder>/report.html is under it
+  #   SNAPSHOT_UPLOAD_HOST    user@host the runner copies snapshot.json to with ssh/scp
+  #                           (the runner's ssh key must be allowed there), or
+  #                           local when that folder is on the runner machine itself
+  #   SNAPSHOT_UPLOAD_DIR     the folder on that host that SNAPSHOT_REPORTS_URL serves
+  # snapshot.json goes next to the nightly's run results:
+  #   SNAPSHOT_UPLOAD_DIR/<NIGHTLY|DEV>/<run tag>/snapshot.json
+  #   = SNAPSHOT_REPORTS_URL/<NIGHTLY|DEV>/<run tag>/snapshot.json
+  # One line per board: name in the nightly's BOARD_RESULT lines, its folder
+  # on the reports server, its name in the snapshot, its SoC family, and the
+  # zsod Jenkins job that builds that family's installer.
+  SNAPSHOT_BOARDS: |
+    am13e230     lp-am13e230     lp_am13e230     AM13E2X  zsod_am13e2x_zephyr_sdk
+    am62l        am62l           am62l_evm       AM62L    zsod_am62l_zephyr_sdk
+    mspm0g3519   lp_mspm0g3519   lp_mspm0g3519   MSPM0    zsod_mspm0_zephyr_sdk
+    mspm0l2228   lp_mspm0l2228   lp_mspm0l2228   MSPM0    zsod_mspm0_zephyr_sdk
+    mspm33c321a  lp_mspm33c321a  lp_mspm33c321a  MSPM33   zsod_mspm33_zephyr_sdk
 
   # Wait for this pull request's other checks before spending board time, and
   # skip the board tests if any of them failed, timed out or could not start.
@@ -55,14 +134,22 @@ env:
   # requests waiting at once must not poll too often.
   POLL_SECONDS: '120'
 
+  # Promotion branches (a manual run can override each one). zephyr is this
+  # repository, ti-zephyr is TIZ_REPO; both are pushed with a short-lived token
+  # of the promotion GitHub App, and both or neither are promoted.
   NEXT_BRANCH: 'v4.4.0-ti-next'
   MAIN_BRANCH: 'v4.4.0-ti'
+  TIZ_REPO: 'demo-promotion/ti-zephyr'
+  TIZ_NEXT_BRANCH: 'next'
+  TIZ_MAIN_BRANCH: 'main'
 
 permissions:
   contents: read
 
+# The 30-minute re-run check has its own group, so it is not held up while the
+# weekly promotion and its snapshot run (up to a few hours).
 concurrency:
-  group: zephyr-board-ci-${{ github.event.pull_request.number || github.ref }}
+  group: zephyr-board-ci-${{ github.event.pull_request.number || (github.event.schedule == '13,43 * * * *' && 'rerun-approved') || github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request_target' }}
 
 jobs:
@@ -1056,25 +1143,95 @@ jobs:
           fi
 
   promotion:
-    name: Weekly promotion to main
-    if: (github.event_name == 'schedule' && github.event.schedule == '30 0 * * 1') || github.event_name == 'workflow_dispatch'
+    name: Weekly promotion to main (zephyr and ti-zephyr)
+    if: (github.event_name == 'schedule' && github.event.schedule == '30 0 * * 1') || (github.event_name == 'workflow_dispatch' && inputs.snapshot_tag == '')
     runs-on: [self-hosted, Linux, X64]          # the self-hosted runner that can reach Jenkins
     timeout-minutes: 30
     permissions:
       contents: write
+    outputs:
+      snapshot: ${{ steps.promote.outputs.snapshot }}
+      tag: ${{ steps.promote.outputs.tag }}
+      run_tag: ${{ steps.promote.outputs.run_tag }}
+      run_type: ${{ steps.promote.outputs.run_type }}
+      zephyr_commit: ${{ steps.promote.outputs.zephyr_commit }}
+      ti_zephyr_commit: ${{ steps.promote.outputs.ti_zephyr_commit }}
+      nightly_build: ${{ steps.promote.outputs.nightly_build }}
+      ignored_boards: ${{ steps.promote.outputs.ignored_boards }}
     env:
       SECRET_URL: ${{ secrets.JENKINS_URL }}
       JENKINS_USER: ${{ secrets.JENKINS_USER }}
       JENKINS_TOKEN: ${{ secrets.JENKINS_TOKEN }}
       REPO: ${{ github.repository }}
       GH_TOKEN: ${{ github.token }}
+      # The promotion GitHub App pushes both main branches: installed on both
+      # repositories with Contents read and write, and on the bypass list of
+      # both protected main branches. GITHUB_TOKEN cannot reach ti-zephyr and
+      # cannot bypass branch protection. Not set up = nothing is pushed.
+      PROMO_APP_CLIENT_ID: ${{ secrets.PROMOTION_APP_CLIENT_ID }}
       DRY_RUN: ${{ inputs.dry_run }}
+      # A manual run can override the branches; empty = the defaults above.
+      IN_NEXT: ${{ inputs.zephyr_next_branch }}
+      IN_MAIN: ${{ inputs.zephyr_main_branch }}
+      IN_TIZ_NEXT: ${{ inputs.ti_zephyr_next_branch }}
+      IN_TIZ_MAIN: ${{ inputs.ti_zephyr_main_branch }}
+      IN_IGNORE: ${{ inputs.ignore_boards }}
       MAX_AGE_DAYS: '14'
     steps:
-      - name: Find the newest all-green nightly and fast-forward main
+      # A token for every repository the App is installed on (zephyr and
+      # ti-zephyr only). It lasts at most 1 hour and is revoked when the job ends.
+      - name: Get a token from the promotion GitHub App
+        id: app
+        if: env.PROMO_APP_CLIENT_ID != ''
+        uses: actions/create-github-app-token@v3
+        env:
+          NODE_USE_ENV_PROXY: '1'               # use the runner's proxy settings, if any
+        with:
+          client-id: ${{ secrets.PROMOTION_APP_CLIENT_ID }}
+          private-key: ${{ secrets.PROMOTION_APP_KEY }}
+          owner: ${{ github.repository_owner }}
+
+      - name: Find the newest all-green nightly and fast-forward both mains
+        id: promote
         shell: bash
+        env:
+          PROMO_TOKEN: ${{ steps.app.outputs.token }}
         run: |
           set -euo pipefail
+
+          Z_NEXT="${IN_NEXT:-$NEXT_BRANCH}";        Z_MAIN="${IN_MAIN:-$MAIN_BRANCH}"
+          T_NEXT="${IN_TIZ_NEXT:-$TIZ_NEXT_BRANCH}"; T_MAIN="${IN_TIZ_MAIN:-$TIZ_MAIN_BRANCH}"
+          for b in "$Z_NEXT" "$Z_MAIN" "$T_NEXT" "$T_MAIN"; do
+            [[ "$b" =~ ^[A-Za-z0-9._/-]+$ ]] || { echo "ERROR: not a valid branch name: '$b'"; exit 1; }
+          done
+          [[ "$Z_NEXT" != "$Z_MAIN" ]] || { echo "ERROR: zephyr next and main are the same branch ($Z_NEXT)"; exit 1; }
+          [[ "$T_NEXT" != "$T_MAIN" ]] || { echo "ERROR: ti-zephyr next and main are the same branch ($T_NEXT)"; exit 1; }
+          echo "zephyr:    ${REPO}: ${Z_NEXT} -> ${Z_MAIN}"
+          echo "ti-zephyr: ${TIZ_REPO}: ${T_NEXT} -> ${T_MAIN}"
+
+          # Boards not checked: lower case, one space between names.
+          IGN_RAW="${IN_IGNORE:-${PROMOTION_IGNORE_BOARDS:-}}"
+          [[ "$IGN_RAW" == "none" ]] && IGN_RAW=""
+          IGNORE=$(echo "$IGN_RAW" | tr 'A-Z,' 'a-z ' | xargs || true)
+          for b in $IGNORE; do
+            [[ "$b" =~ ^[a-z0-9_-]+$ ]] || { echo "ERROR: not a valid board name: '$b'"; exit 1; }
+          done
+          ignored() { [[ " $IGNORE " == *" $1 "* ]]; }
+          if [[ -n "$IGNORE" ]]; then
+            if [[ -n "${IN_IGNORE:-}" ]]; then echo "boards not checked (this run only): $IGNORE"
+            else echo "boards not checked (variable PROMOTION_IGNORE_BOARDS): $IGNORE"; fi
+          fi
+
+          # Promotion tag = snapshot name: cicd.<version>.<time of the nightly run>.
+          VERSION=""
+          if [[ "${TAG_PROMOTIONS:-true}" == "true" ]]; then
+            VERSION="${SNAPSHOT_VERSION:-$(echo "$Z_MAIN" | grep -oE 'v[0-9]+\.[0-9]+\.[0-9]+' | head -n 1 || true)}"
+            if [[ ! "$VERSION" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+              echo "ERROR: cannot take the tag version from '${Z_MAIN}'; set SNAPSHOT_VERSION (for example v4.4.0)"; exit 1
+            fi
+            echo "promotion tags: cicd.${VERSION}.<nightly time>"
+          fi
+          echo
 
           if   [[ -n "${SECRET_URL:-}"  ]]; then URL="$SECRET_URL"
           elif [[ -n "${JENKINS_URL:-}" ]]; then URL="$JENKINS_URL"
@@ -1094,14 +1251,66 @@ jobs:
             echo "Calling Jenkins as $JENKINS_USER"
           fi
 
-          API="https://api.github.com/repos/${REPO}"
-          gh_get() { curl -sf -H "Authorization: Bearer $GH_TOKEN" \
-                            -H "Accept: application/vnd.github+json" "$1"; }
+          Z_API="https://api.github.com/repos/${REPO}"
+          T_API="https://api.github.com/repos/${TIZ_REPO}"
+          Z_TOKEN="$GH_TOKEN"                        # reads
+          T_TOKEN="${PROMO_TOKEN:-$GH_TOKEN}"        # reading a public repository works with either
+          P_TOKEN="${PROMO_TOKEN:-}"                 # pushes and tags, both repositories
+          gh_get() { curl -sf -H "Authorization: Bearer $1" \
+                            -H "Accept: application/vnd.github+json" "$2"; }
 
-          # Where main is now. The walk backwards stops here.
-          MAIN_SHA=$(gh_get "${API}/git/ref/heads/${MAIN_BRANCH}" | jq -r '.object.sha')
-          [[ "$MAIN_SHA" =~ ^[0-9a-f]{40}$ ]] || { echo "ERROR: cannot read ${MAIN_BRANCH}"; exit 1; }
-          echo "${MAIN_BRANCH} is at ${MAIN_SHA:0:12}"
+          # The commit a tag points to: empty = no such tag, ? = could not read it.
+          tag_commit() {   # api token tag
+            local CODE TYPE SHA
+            CODE=$(curl -s -o /tmp/tagref.json -w '%{http_code}' -H "Authorization: Bearer $2" \
+                     -H "Accept: application/vnd.github+json" "${1}/git/ref/tags/${3}" || true)
+            case "$CODE" in
+              404) echo ""; return ;;
+              200) : ;;
+              *)   echo "?"; return ;;
+            esac
+            TYPE=$(jq -r '.object.type // empty' /tmp/tagref.json 2>/dev/null || true)
+            SHA=$(jq -r '.object.sha // empty' /tmp/tagref.json 2>/dev/null || true)
+            if [[ "$TYPE" == "tag" ]]; then
+              SHA=$(gh_get "$2" "${1}/git/tags/${SHA}" | jq -r '.object.sha // empty' || true)
+            fi
+            [[ "$SHA" =~ ^[0-9a-f]{40}$ ]] && echo "$SHA" || echo "?"
+          }
+          # An annotated tag: the tag object, then the ref. Tried 3 times.
+          make_tag() {   # name api push-token commit tag message
+            local NAME="$1" API="$2" PTOK="$3" SHA="$4" TAG="$5" MSG="$6" OBJ TCODE TRY
+            for TRY in 1 2 3; do
+              OBJ=$(curl -s -X POST -H "Authorization: Bearer $PTOK" \
+                      -H "Accept: application/vnd.github+json" "${API}/git/tags" \
+                      -d "$(jq -n --arg t "$TAG" --arg m "$MSG" --arg o "$SHA" \
+                            '{tag:$t, message:$m, object:$o, type:"commit"}')" \
+                    | jq -r '.sha // empty' || true)
+              if [[ -n "$OBJ" ]]; then
+                TCODE=$(curl -s -o /tmp/tag.json -w '%{http_code}' -X POST \
+                  -H "Authorization: Bearer $PTOK" \
+                  -H "Accept: application/vnd.github+json" "${API}/git/refs" \
+                  -d "$(jq -n --arg r "refs/tags/$TAG" --arg s "$OBJ" '{ref:$r, sha:$s}')" || true)
+                if [[ "$TCODE" == "201" ]]; then
+                  echo "Tagged ${NAME} ${TAG}"
+                  echo "- **${NAME}**: tagged \`${TAG}\`." >> "$GITHUB_STEP_SUMMARY"
+                  return 0
+                fi
+                echo "could not create the ${NAME} tag ref (HTTP ${TCODE}), try ${TRY}"; cat /tmp/tag.json || true
+              else
+                echo "could not create the ${NAME} tag object, try ${TRY}"
+              fi
+              sleep 5
+            done
+            echo "- **${NAME}**: tagging \`${TAG}\` FAILED." >> "$GITHUB_STEP_SUMMARY"
+            return 1
+          }
+
+          # Where each main is now. The walk backwards stops once both have a build.
+          Z_MAIN_SHA=$(gh_get "$Z_TOKEN" "${Z_API}/git/ref/heads/${Z_MAIN}" | jq -r '.object.sha')
+          [[ "$Z_MAIN_SHA" =~ ^[0-9a-f]{40}$ ]] || { echo "ERROR: cannot read zephyr ${Z_MAIN}"; exit 1; }
+          T_MAIN_SHA=$(gh_get "$T_TOKEN" "${T_API}/git/ref/heads/${T_MAIN}" | jq -r '.object.sha')
+          [[ "$T_MAIN_SHA" =~ ^[0-9a-f]{40}$ ]] || { echo "ERROR: cannot read ti-zephyr ${T_MAIN}"; exit 1; }
+          echo "zephyr ${Z_MAIN} is at ${Z_MAIN_SHA:0:12}, ti-zephyr ${T_MAIN} is at ${T_MAIN_SHA:0:12}"
           echo
 
           JOB_PATH="job/${JENKINS_JOB//\//\/job\/}"
@@ -1119,7 +1328,7 @@ jobs:
 
           NOW_MS=$(( $(date +%s) * 1000 ))
           MAX_MS=$(( MAX_AGE_DAYS * 86400 * 1000 ))
-          PICK=""; PICK_BUILD=""; STOP=""
+          PICK=""; PICK_TIZ=""; PICK_BUILD=""; PICK_SKIPPED=""; PICK_RT=""; PICK_WT=""; ALREADY=""; STOP=""
 
           for i in $(seq 0 $((COUNT - 1))); do
             B=$(echo "$BUILDS" | jq -c ".[$i]")
@@ -1133,13 +1342,9 @@ jobs:
               echo "  build #$N  - description has no commit, skipping"; continue
             fi
 
-            # Reached what main already has: everything older is in main too.
-            if [[ "$C" == "$MAIN_SHA" ]]; then
-              STOP="main already has build #$N (${C:0:12}); nothing newer has passed on every board"
-              break
-            fi
-
-            if [[ "$R" != "SUCCESS" ]]; then
+            # A failed nightly can still be used when only ignored boards
+            # failed; the console is checked for that below.
+            if [[ "$R" != "SUCCESS" && ! ( -n "$IGNORE" && "$R" == "FAILURE" ) ]]; then
               echo "  build #$N  ${C:0:12}  ${AGE}d ago  $R  - a board failed, walking back"
               continue
             fi
@@ -1152,25 +1357,64 @@ jobs:
             # A top-level SUCCESS is the pipeline's verdict, and the pipeline
             # is configured separately in Jenkins. Confirm it here too, from
             # the build's own console, so a pipeline change cannot quietly
-            # widen what the promotion accepts.
+            # widen what the promotion accepts. The same console names the
+            # ti-zephyr commit every board tested with this zephyr commit.
             BURL=$(echo "$B" | jq -r '.url')
-            LINES=$(curl -sf $JOPTS "${BURL}consoleText" | grep -o 'BOARD_RESULT: .*' || true)
+            CONSOLE=$(curl -sf $JOPTS "${BURL}consoleText" || true)
+            TC=$(echo "$CONSOLE" | grep -o 'TI-ZEPHYR_COMMIT: [0-9a-f]\{40\}' | head -n 1 | awk '{print $2}' || true)
+            # The run tag names the nightly's report folders and the promotion tag.
+            RT=$(echo "$CONSOLE" | grep -oE 'CICD tag for this run: cicd_zephyr_[0-9]{12}' | head -n 1 | awk '{print $NF}' || true)
+            WT=$(echo "$CONSOLE" | grep -oE 'BUILD_TYPE: (NIGHTLY|DEV)' | head -n 1 | awk '{print $NF}' || true)
+
+            # Reached what both mains already have: everything older is in them too.
+            if [[ "$C" == "$Z_MAIN_SHA" && "$TC" == "$T_MAIN_SHA" ]]; then
+              STOP="both mains already have build #$N (zephyr ${C:0:12}, ti-zephyr ${TC:0:12}); nothing newer has passed on every board"
+              # A run that stopped half-way through tagging this pair is finished below.
+              if [[ "${TAG_PROMOTIONS:-true}" == "true" && -n "$RT" ]]; then
+                PICK="$C"; PICK_TIZ="$TC"; PICK_BUILD="$N"; PICK_RT="$RT"; PICK_WT="$WT"; ALREADY=1
+              fi
+              break
+            fi
+
+            LINES=$(echo "$CONSOLE" | grep -o 'BOARD_RESULT: .*' || true)
             if [[ -z "$LINES" ]]; then
               echo "  build #$N  ${C:0:12}  ${AGE}d ago  SUCCESS but reported no boards - skipping"
               continue
             fi
-            BAD=$(echo "$LINES" | awk '$3 != "SUCCESS" {print $2" ("$3")"}' | paste -sd', ' -)
+            BAD=$(echo "$LINES" | awk -v ign=" $IGNORE " 'index(ign, " "$2" ")==0 && $3 != "SUCCESS" {print $2" ("$3")"}' | paste -sd',' - | sed 's/,/, /g')
             if [[ -n "$BAD" ]]; then
-              echo "  build #$N  ${C:0:12}  ${AGE}d ago  SUCCESS but not every board passed: $BAD - skipping"
+              echo "  build #$N  ${C:0:12}  ${AGE}d ago  $R but not every board passed: $BAD - skipping"
               continue
             fi
-            NBOARDS=$(echo "$LINES" | wc -l | tr -d ' ')
-            echo "  build #$N  ${C:0:12}  ${AGE}d ago  SUCCESS  - all $NBOARDS boards green"
-            PICK="$C"; PICK_BUILD="$N"
+            if [[ "$R" != "SUCCESS" ]]; then
+              # Use it only if Jenkins failed it for ignored boards alone.
+              WHYF=$(echo "$CONSOLE" | grep -oE '(Boards failed|required boards not green): .*' | sed -E 's/^[^:]*: //' | tr ',' ' ' || true)
+              OTHER=""
+              for b in $WHYF; do ignored "$b" || OTHER="$OTHER $b"; done
+              if [[ -z "$WHYF" || -n "$OTHER" ]]; then
+                echo "  build #$N  ${C:0:12}  ${AGE}d ago  $R  - failed for a reason other than the ignored boards${OTHER:+ ($OTHER)}, walking back"
+                continue
+              fi
+            fi
+            CHECKED=$(echo "$LINES" | awk -v ign=" $IGNORE " 'index(ign, " "$2" ")==0' | wc -l | tr -d ' ')
+            if [[ "$CHECKED" -eq 0 ]]; then
+              echo "  build #$N  ${C:0:12}  ${AGE}d ago  only ignored boards reported - skipping"
+              continue
+            fi
+            SKIPPED=$(echo "$LINES" | awk -v ign=" $IGNORE " 'index(ign, " "$2" ")>0 {print $2" ("$3")"}' | paste -sd',' - | sed 's/,/, /g')
+            if [[ "${TAG_PROMOTIONS:-true}" == "true" && -z "$RT" ]]; then
+              echo "  build #$N  ${C:0:12}  ${AGE}d ago  console has no 'CICD tag for this run' line (needed for the tag) - skipping"
+              continue
+            fi
+            echo "  build #$N  zephyr ${C:0:12}  ti-zephyr ${TC:0:12}  ${AGE}d ago  $R  - all $CHECKED checked boards green${SKIPPED:+, not checked: $SKIPPED}"
+            PICK="$C"; PICK_TIZ="$TC"; PICK_BUILD="$N"; PICK_SKIPPED="$SKIPPED"; PICK_RT="$RT"; PICK_WT="$WT"
             break
           done
 
           echo
+          if [[ -n "$ALREADY" ]]; then
+            echo "Both mains already have build #${PICK_BUILD}; checking that both repositories carry its tag"
+          fi
           if [[ -z "$PICK" ]]; then
             MSG="${STOP:-no all-green nightly build was found}"
             echo "NOT PROMOTING: $MSG"
@@ -1178,102 +1422,591 @@ jobs:
             exit 0
           fi
 
-          # The commit must still be on next.
-          S=$(gh_get "${API}/compare/${PICK}...${NEXT_BRANCH}" | jq -r '.status')
-          if [[ "$S" != "ahead" && "$S" != "identical" ]]; then
-            echo "REFUSING: ${PICK:0:12} is no longer on ${NEXT_BRANCH} ('$S'); the branch was probably rebased."
-            { echo "### Weekly promotion refused"; echo
-              echo "Tested commit \`${PICK:0:12}\` is not on \`${NEXT_BRANCH}\` any more (\`$S\`)."; } >> "$GITHUB_STEP_SUMMARY"
+          REPORT_ONLY=""
+          if [[ "${PROMOTION_ENABLED:-false}" != "true" ]]; then
+            REPORT_ONLY="PROMOTION_ENABLED is not 'true': reporting only, nothing pushed."
+          elif [[ "${DRY_RUN:-false}" == "true" ]]; then
+            REPORT_ONLY="DRY RUN: nothing was pushed."
+          fi
+          SNAP_TAG=""
+          if [[ "${TAG_PROMOTIONS:-true}" == "true" ]]; then SNAP_TAG="cicd.${VERSION}.${PICK_RT#cicd_zephyr_}"; fi
+          TIZ_TXT="\`${PICK_TIZ:0:12}\`"; [[ -n "$PICK_TIZ" ]] || TIZ_TXT="(commit not recorded)"
+          { echo "### Weekly promotion"; echo
+            WHICH="every required board"; [[ -n "$PICK_SKIPPED" ]] && WHICH="every checked board"
+            if [[ -n "$ALREADY" ]]; then
+              echo "Both mains already have Jenkins nightly build #${PICK_BUILD} (zephyr \`${PICK:0:12}\` with ti-zephyr ${TIZ_TXT}); nothing newer has passed on every board."
+            else
+              echo "Jenkins nightly build #${PICK_BUILD}: ${WHICH} green on zephyr \`${PICK:0:12}\` with ti-zephyr ${TIZ_TXT}."
+            fi
+            [[ -n "$SNAP_TAG" ]] && echo "Promotion tag and snapshot name: \`${SNAP_TAG}\` (nightly run \`${PICK_RT}\`)."
+            [[ -n "$PICK_SKIPPED" ]] && echo "Not checked (ignore list): ${PICK_SKIPPED}."
+            [[ -n "$REPORT_ONLY" ]] && echo "${REPORT_ONLY}"
+            echo; } >> "$GITHUB_STEP_SUMMARY"
+
+          # Both repositories move together or not at all: every check runs for
+          # both before anything is pushed, and one problem stops both.
+          declare -A ST WHY AHEADN
+          check() {   # name api read-token push-token next main commit
+            local NAME="$1" API="$2" TOK="$3" PTOK="$4" NEXT="$5" MAIN="$6" SHA="$7" S P
+            if [[ ! "$SHA" =~ ^[0-9a-f]{40}$ ]]; then
+              ST[$NAME]=fail; WHY[$NAME]="build #${PICK_BUILD} does not record which ${NAME} commit it tested"; return
+            fi
+            # The commit must still be on next.
+            S=$(gh_get "$TOK" "${API}/compare/${SHA}...${NEXT}" | jq -r '.status' || true)
+            if [[ "$S" != "ahead" && "$S" != "identical" ]]; then
+              ST[$NAME]=fail; WHY[$NAME]="tested commit \`${SHA:0:12}\` is not on \`${NEXT}\` any more (\`${S:-unreadable}\`)"; return
+            fi
+            # main must need it, and may only move forwards.
+            S=$(gh_get "$TOK" "${API}/compare/${MAIN}...${SHA}" | jq -r '.status' || true)
+            case "$S" in
+              identical) ST[$NAME]=same; return ;;
+              ahead) : ;;
+              behind)
+                ST[$NAME]=fail; WHY[$NAME]="\`${MAIN}\` is already past the tested commit \`${SHA:0:12}\`"; return ;;
+              *)
+                ST[$NAME]=fail; WHY[$NAME]="\`${MAIN}\` has diverged (\`${S:-unreadable}\`); a fast-forward is not possible"; return ;;
+            esac
+            AHEADN[$NAME]=$(gh_get "$TOK" "${API}/compare/${MAIN}...${SHA}" | jq -r '.ahead_by' || echo "?")
+            if [[ -z "$REPORT_ONLY" ]]; then
+              if [[ -z "$PTOK" ]]; then
+                ST[$NAME]=fail; WHY[$NAME]="no token with write access (set up the promotion GitHub App: secrets PROMOTION_APP_CLIENT_ID and PROMOTION_APP_KEY)"; return
+              fi
+              # A token that says it cannot push would fail half-way; find out now.
+              P=$(gh_get "$PTOK" "${API}" | jq -r 'if has("permissions") then (.permissions.push|tostring) else "unknown" end' || echo "unreadable")
+              if [[ "$P" == "false" || "$P" == "unreadable" ]]; then
+                ST[$NAME]=fail; WHY[$NAME]="the token cannot push to this repository (\`${P}\`)"; return
+              fi
+            fi
+            ST[$NAME]=push
+          }
+
+          check "zephyr"    "$Z_API" "$Z_TOKEN" "$P_TOKEN" "$Z_NEXT" "$Z_MAIN" "$PICK"
+          check "ti-zephyr" "$T_API" "$T_TOKEN" "$P_TOKEN" "$T_NEXT" "$T_MAIN" "$PICK_TIZ"
+
+          # Both repositories get the tag, also one whose main is already there.
+          # A tag is never moved: one on another commit stops the promotion.
+          declare -A TS
+          if [[ -n "$SNAP_TAG" ]]; then
+            for NAME in zephyr ti-zephyr; do
+              [[ "${ST[$NAME]}" == fail ]] && continue
+              if [[ "$NAME" == zephyr ]]; then X=$(tag_commit "$Z_API" "$Z_TOKEN" "$SNAP_TAG"); W="$PICK"
+              else X=$(tag_commit "$T_API" "$T_TOKEN" "$SNAP_TAG"); W="$PICK_TIZ"; fi
+              if [[ -z "$X" ]]; then TS[$NAME]=new
+              elif [[ "$X" == "$W" ]]; then TS[$NAME]=tagged
+              elif [[ "$X" == "?" ]]; then ST[$NAME]=fail; WHY[$NAME]="cannot read whether the tag \`${SNAP_TAG}\` exists"
+              else ST[$NAME]=fail; WHY[$NAME]="the tag \`${SNAP_TAG}\` already exists on another commit (\`${X:0:12}\`)"; fi
+            done
+          fi
+          NOTE=""
+          if [[ -n "$PICK_SKIPPED" ]]; then NOTE="Not checked (ignore list): ${PICK_SKIPPED}"; fi
+          tag_msg() {   # next main commit other-name other-commit
+            printf 'CI/CD snapshot %s\n\nPromoted %s -> %s.\nEvery checked board passed on this commit in Jenkins nightly build #%s\n(run %s), tested together with %s %s.\nCommit: %s\n%s' \
+              "$SNAP_TAG" "$1" "$2" "$PICK_BUILD" "$PICK_RT" "$4" "$5" "$3" "$NOTE"
+          }
+          tag_all() {   # creates every missing tag; 1 = one failed
+            local RC=0
+            if [[ "${TS[zephyr]:-}" == new ]]; then
+              make_tag "zephyr" "$Z_API" "$P_TOKEN" "$PICK" "$SNAP_TAG" "$(tag_msg "$Z_NEXT" "$Z_MAIN" "$PICK" ti-zephyr "$PICK_TIZ")" || RC=1
+            fi
+            if [[ "${TS[ti-zephyr]:-}" == new ]]; then
+              make_tag "ti-zephyr" "$T_API" "$P_TOKEN" "$PICK_TIZ" "$SNAP_TAG" "$(tag_msg "$T_NEXT" "$T_MAIN" "$PICK_TIZ" zephyr "$PICK")" || RC=1
+            fi
+            [[ "${TS[zephyr]:-}"    == tagged ]] && echo "- **zephyr**: already tagged \`${SNAP_TAG}\`." >> "$GITHUB_STEP_SUMMARY"
+            [[ "${TS[ti-zephyr]:-}" == tagged ]] && echo "- **ti-zephyr**: already tagged \`${SNAP_TAG}\`." >> "$GITHUB_STEP_SUMMARY"
+            return $RC
+          }
+          # Hands the pair to the snapshot job.
+          snapshot_due() {
+            if [[ -z "$SNAP_TAG" ]]; then
+              echo "TAG_PROMOTIONS is not 'true': no tag, so no snapshot." >> "$GITHUB_STEP_SUMMARY"; return
+            fi
+            if [[ "${SNAPSHOT_ENABLED:-false}" != "true" ]]; then
+              echo "SNAPSHOT_ENABLED is not 'true': no snapshot started." >> "$GITHUB_STEP_SUMMARY"; return
+            fi
+            { echo "snapshot=true"; echo "tag=${SNAP_TAG}"; echo "run_tag=${PICK_RT}"; echo "run_type=${PICK_WT:-NIGHTLY}"
+              echo "zephyr_commit=${PICK}"; echo "ti_zephyr_commit=${PICK_TIZ}"; echo "nightly_build=${PICK_BUILD}"
+              echo "ignored_boards=${IGNORE}"; } >> "${GITHUB_OUTPUT:-/dev/null}"
+            echo "Snapshot \`${SNAP_TAG}\`: starts next, in the job *CI/CD snapshot*." >> "$GITHUB_STEP_SUMMARY"
+          }
+          for NAME in zephyr ti-zephyr; do
+            echo "  ${NAME}: ${ST[$NAME]}${WHY[$NAME]:+ - ${WHY[$NAME]}}"
+          done
+          echo
+
+          if [[ "${ST[zephyr]}" == fail || "${ST[ti-zephyr]}" == fail ]]; then
+            echo "NOT PROMOTING: zephyr and ti-zephyr are promoted together, and one of them has a problem."
+            { echo "**Nothing promoted.** zephyr and ti-zephyr are promoted together, and one of them has a problem:"; echo
+              for NAME in zephyr ti-zephyr; do
+                if [[ "${ST[$NAME]}" == fail ]]; then echo "- **${NAME}**: ${WHY[$NAME]}."
+                else echo "- **${NAME}**: OK, but not promoted because the other repository has a problem."; fi
+              done; } >> "$GITHUB_STEP_SUMMARY"
             exit 1
           fi
 
-          # main must need it, and may only move forwards.
-          S=$(gh_get "${API}/compare/${MAIN_BRANCH}...${PICK}" | jq -r '.status')
-          case "$S" in
-            ahead) : ;;
-            identical|behind)
-              echo "main is already at or past ${PICK:0:12}; nothing to do"
-              { echo "### Weekly promotion: main already up to date"; } >> "$GITHUB_STEP_SUMMARY"
-              exit 0 ;;
-            *)
-              echo "REFUSING: ${MAIN_BRANCH} has diverged from ${PICK:0:12} ('$S')."
-              { echo "### Weekly promotion refused"; echo
-                echo "\`${MAIN_BRANCH}\` has diverged (\`$S\`); a fast-forward is not possible."; } >> "$GITHUB_STEP_SUMMARY"
-              exit 1 ;;
-          esac
-
-          AHEAD=$(gh_get "${API}/compare/${MAIN_BRANCH}...${PICK}" | jq -r '.ahead_by')
-          echo "Promoting build #${PICK_BUILD}: ${MAIN_BRANCH} -> ${PICK:0:12} (${AHEAD} commits)"
-
-          if [[ "${PROMOTION_ENABLED:-false}" != "true" || "${DRY_RUN:-false}" == "true" ]]; then
-            if [[ "${PROMOTION_ENABLED:-false}" != "true" ]]; then
-              echo "PROMOTION_ENABLED is not 'true': reporting only, nothing pushed."
-            else
-              echo "DRY RUN: nothing was pushed."
+          if [[ "${ST[zephyr]}" == same && "${ST[ti-zephyr]}" == same ]]; then
+            # One repository has the tag and the other not: an earlier run
+            # stopped between the two tags. Finish it, and then the snapshot.
+            NEWN=0
+            [[ "${TS[zephyr]:-}" == new ]] && NEWN=$((NEWN + 1))
+            [[ "${TS[ti-zephyr]:-}" == new ]] && NEWN=$((NEWN + 1))
+            if [[ -n "$SNAP_TAG" && "$NEWN" -eq 1 ]]; then
+              if [[ -n "$REPORT_ONLY" ]]; then
+                echo "$REPORT_ONLY"
+                echo "Would finish tagging this pair \`${SNAP_TAG}\` (one repository has the tag, the other not)." >> "$GITHUB_STEP_SUMMARY"
+                exit 0
+              fi
+              if [[ -z "$P_TOKEN" ]]; then
+                echo "**Not tagged:** no token with write access (set up the promotion GitHub App)." >> "$GITHUB_STEP_SUMMARY"; exit 1
+              fi
+              echo "Finishing the tags of build #${PICK_BUILD}: ${SNAP_TAG}"
+              tag_all || { echo "**Tagging failed.** Run the workflow again to finish it." >> "$GITHUB_STEP_SUMMARY"; exit 1; }
+              snapshot_due
+              exit 0
             fi
-            { echo "### Weekly promotion (reporting only)"; echo
-              echo "Would fast-forward \`${MAIN_BRANCH}\` to \`${PICK:0:12}\`, ${AHEAD} commits, from Jenkins build #${PICK_BUILD}."
-              [[ "${TAG_PROMOTIONS:-true}" == "true" ]] && echo "Would tag it \`${MAIN_BRANCH}-$(date -u +%Y%m%d)\`."; } >> "$GITHUB_STEP_SUMMARY"
+            echo "Both mains are already at build #${PICK_BUILD}; nothing to do"
+            echo "Both \`${Z_MAIN}\` and \`${T_MAIN}\` already have this pair; nothing to do." >> "$GITHUB_STEP_SUMMARY"
             exit 0
           fi
 
-          # force:false makes GitHub refuse anything that is not a
-          # fast-forward, so history can never be rewritten here.
-          CODE=$(curl -s -o /tmp/push.json -w '%{http_code}' -X PATCH \
-            -H "Authorization: Bearer $GH_TOKEN" \
-            -H "Accept: application/vnd.github+json" \
-            "${API}/git/refs/heads/${MAIN_BRANCH}" \
-            -d "{\"sha\":\"${PICK}\",\"force\":false}")
+          if [[ -n "$REPORT_ONLY" ]]; then
+            echo "$REPORT_ONLY"
+            { for NAME in zephyr ti-zephyr; do
+                if [[ "$NAME" == zephyr ]]; then M="$Z_MAIN"; C="$PICK"; else M="$T_MAIN"; C="$PICK_TIZ"; fi
+                if [[ "${ST[$NAME]}" == same ]]; then echo "- **${NAME}**: \`${M}\` already up to date."
+                else echo "- **${NAME}**: would fast-forward \`${M}\` to \`${C:0:12}\`, ${AHEADN[$NAME]} commits."; fi
+              done
+              [[ -n "$SNAP_TAG" ]] && echo "- Would tag both repositories \`${SNAP_TAG}\`, then start the snapshot (if SNAPSHOT_ENABLED is 'true')."
+            } >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
 
-          if [[ "$CODE" != "200" ]]; then
-            echo "PUSH REFUSED (HTTP $CODE):"; cat /tmp/push.json
-            { echo "### Weekly promotion failed"; echo
-              echo "GitHub refused the push (HTTP $CODE). A branch protection rule on \`${MAIN_BRANCH}\` usually causes this."; } >> "$GITHUB_STEP_SUMMARY"
+          # force:false makes GitHub refuse anything that is not a fast-forward,
+          # so history can never be rewritten here.
+          PUSHED=""; FAILED=""
+          push() {   # name api push-token main commit
+            local NAME="$1" API="$2" PTOK="$3" MAIN="$4" SHA="$5" CODE
+            CODE=$(curl -s -o /tmp/push.json -w '%{http_code}' -X PATCH \
+              -H "Authorization: Bearer $PTOK" \
+              -H "Accept: application/vnd.github+json" \
+              "${API}/git/refs/heads/${MAIN}" \
+              -d "{\"sha\":\"${SHA}\",\"force\":false}")
+            if [[ "$CODE" != "200" ]]; then
+              echo "PUSH REFUSED ${NAME} (HTTP $CODE):"; cat /tmp/push.json
+              echo "- **${NAME}**: GitHub refused the push (HTTP $CODE). Usually the promotion GitHub App is not on the bypass list of the protected \`${MAIN}\`." >> "$GITHUB_STEP_SUMMARY"
+              FAILED="$NAME"; return
+            fi
+            echo "Promoted ${NAME}: ${MAIN} is now at ${SHA:0:12}"
+            echo "- **${NAME}**: \`${MAIN}\` fast-forwarded to \`${SHA:0:12}\` (${AHEADN[$NAME]} commits)." >> "$GITHUB_STEP_SUMMARY"
+            PUSHED="${PUSHED} ${NAME}"
+          }
+          [[ "${ST[zephyr]}" == push ]] && push "zephyr" "$Z_API" "$P_TOKEN" "$Z_MAIN" "$PICK"
+          if [[ -z "$FAILED" && "${ST[ti-zephyr]}" == push ]]; then
+            push "ti-zephyr" "$T_API" "$P_TOKEN" "$T_MAIN" "$PICK_TIZ"
+          fi
+          [[ "${ST[zephyr]}"    == same ]] && echo "- **zephyr**: \`${Z_MAIN}\` already up to date." >> "$GITHUB_STEP_SUMMARY"
+          [[ "${ST[ti-zephyr]}" == same ]] && echo "- **ti-zephyr**: \`${T_MAIN}\` already up to date." >> "$GITHUB_STEP_SUMMARY"
+
+          if [[ -n "$FAILED" ]]; then
+            if [[ -n "$PUSHED" ]]; then
+              # A push cannot be undone without rewriting history. The next run
+              # finds the same pair and promotes the one that is behind.
+              echo "PARTIAL: promoted${PUSHED}, but ${FAILED} failed. Fix it and run the workflow again; it finishes the same pair."
+              { echo; echo "**Partly promoted:**${PUSHED} moved, ${FAILED} did not. Fix the cause and run the workflow again: it finds the same build and promotes ${FAILED} to match."; } >> "$GITHUB_STEP_SUMMARY"
+            fi
             exit 1
           fi
 
-          echo "Promoted: ${MAIN_BRANCH} is now at ${PICK:0:12}"
-          { echo "### Weekly promotion done"; echo
-            echo "\`${MAIN_BRANCH}\` fast-forwarded to \`${PICK:0:12}\` (${AHEAD} commits)."
-            echo "Evidence: Jenkins nightly build #${PICK_BUILD}, every required board green."; } >> "$GITHUB_STEP_SUMMARY"
+          # Both repositories carry the same tag, the snapshot name.
+          if [[ -n "$SNAP_TAG" ]]; then
+            if ! tag_all; then
+              echo "PROMOTED, BUT TAGGING FAILED: run the workflow again; it finishes the tags and then the snapshot."
+              { echo; echo "**Promoted, but tagging failed.** Run the workflow again: it finds the same pair on both mains, finishes the tags, and then starts the snapshot. If neither repository got the tag, create \`${SNAP_TAG}\` by hand on zephyr \`${PICK:0:12}\` and ti-zephyr \`${PICK_TIZ:0:12}\`, then run the snapshot by hand."; } >> "$GITHUB_STEP_SUMMARY"
+              exit 1
+            fi
+          fi
+          snapshot_due
+          exit 0
 
-          # An annotated tag, so the tag itself records which build vouched for
-          # the commit. Two calls: create the tag object, then the ref.
-          if [[ "${TAG_PROMOTIONS:-true}" == "true" ]]; then
-            TAG="${MAIN_BRANCH}-$(date -u +%Y%m%d)"
-            MSG=$(printf 'Weekly promotion %s\n\nPromoted %s -> %s, %s commits.\nEvery required board passed on this commit in Jenkins nightly build #%s.\nCommit: %s\n' \
-                    "$(date -u +%Y-%m-%d)" "$NEXT_BRANCH" "$MAIN_BRANCH" "$AHEAD" "$PICK_BUILD" "$PICK")
+  snapshot:
+    name: CI/CD snapshot (installers and test reports)
+    needs: promotion
+    # After a promotion that moved a main branch (and SNAPSHOT_ENABLED), or a
+    # manual run with snapshot_tag (snapshot only, no promotion).
+    if: ${{ !cancelled() && ((needs.promotion.result == 'success' && needs.promotion.outputs.snapshot == 'true') || (github.event_name == 'workflow_dispatch' && inputs.snapshot_tag != '')) }}
+    runs-on: [self-hosted, Linux, X64]          # the self-hosted runner that can reach Jenkins
+    timeout-minutes: 270
+    permissions:
+      contents: read
+    env:
+      # The zsod Jenkins: the 4 installer jobs and the snapshot publish job.
+      ZSOD_URL: ${{ secrets.ZSOD_JENKINS_URL }}
+      ZSOD_USER: ${{ secrets.ZSOD_JENKINS_USER }}
+      ZSOD_TOKEN: ${{ secrets.ZSOD_JENKINS_TOKEN }}
+      REPO: ${{ github.repository }}
+      GH_TOKEN: ${{ github.token }}
+      P_TAG: ${{ needs.promotion.outputs.tag }}
+      P_RUN_TAG: ${{ needs.promotion.outputs.run_tag }}
+      P_RUN_TYPE: ${{ needs.promotion.outputs.run_type }}
+      P_ZEPHYR: ${{ needs.promotion.outputs.zephyr_commit }}
+      P_BUILD: ${{ needs.promotion.outputs.nightly_build }}
+      P_IGNORED: ${{ needs.promotion.outputs.ignored_boards }}
+      IN_TAG: ${{ inputs.snapshot_tag }}
+      IN_TIZ_REF: ${{ inputs.snapshot_ti_zephyr_ref }}
+      IN_INSTALLERS: ${{ inputs.installer_builds }}
+      IN_IGNORE: ${{ inputs.ignore_boards }}
+      IN_DRY: ${{ inputs.dry_run }}
+      IN_NEXT: ${{ inputs.zephyr_next_branch }}
+      INSTALLER_FILES_URL: ${{ secrets.SNAPSHOT_INSTALLER_URL }}
+      REPORTS_URL: ${{ secrets.SNAPSHOT_REPORTS_URL }}
+      UPLOAD_HOST: ${{ secrets.SNAPSHOT_UPLOAD_HOST }}
+      UPLOAD_DIR: ${{ secrets.SNAPSHOT_UPLOAD_DIR }}
+      PUBLISH_WAIT_MINUTES: '60'
+    steps:
+      - name: Build the installers, write snapshot.json and publish the snapshot
+        shell: bash
+        run: |
+          set -euo pipefail
+          SUM="$GITHUB_STEP_SUMMARY"
+          # This repository is public: no internal address goes into the summary.
+          nolinks() { sed -E 's#https?://[^[:space:]|)"<>]+#(link removed)#g'; }
+          fail() { echo "ERROR: $1" | nolinks; { echo; echo "**Snapshot not published:** $1"; } | nolinks >> "$SUM"; exit 1; }
 
-            # Never move an existing tag: someone may already reference it.
-            BASE_TAG="$TAG"; N=1
-            while curl -sf -o /dev/null -H "Authorization: Bearer $GH_TOKEN" \
-                    "${API}/git/ref/tags/${TAG}"; do
-              N=$((N+1)); TAG="${BASE_TAG}-${N}"
-              [[ $N -gt 20 ]] && { echo "Too many tags for today; not tagging."; TAG=""; break; }
-            done
-
-            if [[ -n "$TAG" ]]; then
-              OBJ=$(curl -s -X POST -H "Authorization: Bearer $GH_TOKEN" \
-                      -H "Accept: application/vnd.github+json" "${API}/git/tags" \
-                      -d "$(jq -n --arg t "$TAG" --arg m "$MSG" --arg o "$PICK" \
-                            '{tag:$t, message:$m, object:$o, type:"commit"}')" \
-                    | jq -r '.sha // empty')
-              if [[ -n "$OBJ" ]]; then
-                TCODE=$(curl -s -o /tmp/tag.json -w '%{http_code}' -X POST \
-                  -H "Authorization: Bearer $GH_TOKEN" \
-                  -H "Accept: application/vnd.github+json" "${API}/git/refs" \
-                  -d "$(jq -n --arg r "refs/tags/$TAG" --arg s "$OBJ" '{ref:$r, sha:$s}')")
-                if [[ "$TCODE" == "201" ]]; then
-                  echo "Tagged ${TAG}"
-                  echo "Tagged as \`${TAG}\`." >> "$GITHUB_STEP_SUMMARY"
-                else
-                  echo "WARNING: could not create the tag ref (HTTP $TCODE):"; cat /tmp/tag.json
-                  echo "Promotion succeeded but tagging failed (HTTP $TCODE)." >> "$GITHUB_STEP_SUMMARY"
-                fi
-              else
-                echo "WARNING: could not create the tag object; the promotion stands."
+          # ---- What to publish ------------------------------------------------
+          if [[ -n "${IN_TAG:-}" ]]; then
+            TAG="$IN_TAG"; TIZ_REF="${IN_TIZ_REF:-$IN_TAG}"; Z_COMMIT=""; RUN_TYPE=NIGHTLY
+            # A manual run publishes for real only when its dry_run box is unticked.
+            DRY=true; [[ "${IN_DRY:-true}" == "false" ]] && DRY=false
+            IGN_RAW="${IN_IGNORE:-${PROMOTION_IGNORE_BOARDS:-}}"; WHO="manual run (snapshot only)"
+          else
+            TAG="${P_TAG:-}"; TIZ_REF="${P_TAG:-}"; Z_COMMIT="${P_ZEPHYR:-}"; RUN_TYPE="${P_RUN_TYPE:-NIGHTLY}"
+            DRY="${SNAPSHOT_DRY_RUN:-true}"; IGN_RAW="${P_IGNORED:-}"; WHO="promotion of Jenkins nightly build #${P_BUILD:-?}"
+            IN_INSTALLERS=""
+          fi
+          [[ "$IGN_RAW" == "none" ]] && IGN_RAW=""
+          IGNORE=$(echo "$IGN_RAW" | tr 'A-Z,' 'a-z ' | xargs || true)
+          ignored() { [[ " $IGNORE " == *" $1 "* ]]; }
+          [[ "$DRY" == "true" ]] || DRY=false
+          [[ "$RUN_TYPE" =~ ^(NIGHTLY|DEV)$ ]] || RUN_TYPE=NIGHTLY
+          if [[ ! "$TAG" =~ ^cicd\.v[0-9]+\.[0-9]+\.[0-9]+\.([0-9]{12})$ ]]; then
+            fail "not a snapshot tag: '${TAG}' (expected for example cicd.v4.4.0.202612141940)"
+          fi
+          RUN_TAG="cicd_zephyr_${BASH_REMATCH[1]}"
+          if [[ -n "${P_RUN_TAG:-}" && "$P_RUN_TAG" != "$RUN_TAG" ]]; then
+            fail "the tag ${TAG} does not match the nightly run ${P_RUN_TAG}"
+          fi
+          [[ "$TIZ_REF" =~ ^[A-Za-z0-9._/-]+$ ]] || fail "not a valid ti-zephyr branch or tag: '${TIZ_REF}'"
+          Z_NEXT="${IN_NEXT:-$NEXT_BRANCH}"
+          if [[ -z "$Z_COMMIT" ]]; then
+            # Manual run: the tested zephyr commit is the one the zephyr tag is on.
+            ZT=$(curl -sf -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/vnd.github+json" \
+                   "https://api.github.com/repos/${REPO}/git/ref/tags/${TAG}" || true)
+            if [[ -n "$ZT" ]]; then
+              Z_COMMIT=$(echo "$ZT" | jq -r '.object.sha // empty')
+              if [[ "$(echo "$ZT" | jq -r '.object.type // empty')" == "tag" ]]; then
+                Z_COMMIT=$(curl -sf -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/vnd.github+json" \
+                             "https://api.github.com/repos/${REPO}/git/tags/${Z_COMMIT}" | jq -r '.object.sha // empty' || true)
               fi
             fi
+          fi
+          echo "snapshot ${TAG}: nightly run ${RUN_TAG} (${RUN_TYPE}), installers from ti-zephyr ${TIZ_REF}, publish DRY_RUN=${DRY}"
+          { echo "### CI/CD snapshot \`${TAG}\`"; echo
+            echo "Started by: ${WHO}. Test reports: nightly run \`${RUN_TAG}\`. Installers built from ti-zephyr \`${TIZ_REF}\`."
+            [[ "$TIZ_REF" != "$TAG" ]] && echo "**Note:** the installers are built from ti-zephyr \`${TIZ_REF}\`, not from the tag, so they may not match the tested commits."
+            [[ "$DRY" == "true" ]] && echo "DRY RUN: the publish job runs with DRY_RUN=true and publishes nothing."
+            echo; } >> "$SUM"
+
+          # ---- The board table -------------------------------------------------
+          B_RES=(); B_DIR=(); B_NAME=(); B_FAM=(); FAMS=(); declare -A FAM_JOB
+          while read -r r d n f j _; do
+            [[ -z "${r:-}" || "$r" == \#* ]] && continue
+            for v in "$r" "$d" "$n" "$f" "$j"; do
+              [[ "$v" =~ ^[A-Za-z0-9_.-]+$ ]] || fail "SNAPSHOT_BOARDS: bad value '${v}'"
+            done
+            B_RES+=("$r"); B_DIR+=("$d"); B_NAME+=("$n"); B_FAM+=("$f")
+            if [[ -z "${FAM_JOB[$f]:-}" ]]; then FAM_JOB[$f]="$j"; FAMS+=("$f")
+            elif [[ "${FAM_JOB[$f]}" != "$j" ]]; then fail "SNAPSHOT_BOARDS: family ${f} has two installer jobs"; fi
+          done <<< "${SNAPSHOT_BOARDS:-}"
+          [[ ${#B_RES[@]} -gt 0 ]] || fail "SNAPSHOT_BOARDS is empty"
+          [[ -n "${INSTALLER_FILES_URL:-}" && -n "${REPORTS_URL:-}" ]] \
+            || fail "the installer and report server addresses are not set (secrets SNAPSHOT_INSTALLER_URL, SNAPSHOT_REPORTS_URL)"
+          [[ -n "${UPLOAD_HOST:-}" && -n "${UPLOAD_DIR:-}" ]] \
+            || fail "where to copy snapshot.json is not set (secrets SNAPSHOT_UPLOAD_HOST, SNAPSHOT_UPLOAD_DIR)"
+          [[ "$UPLOAD_HOST" == "local" || "$UPLOAD_HOST" =~ ^[A-Za-z0-9._-]+@[A-Za-z0-9.-]+$ ]] \
+            || fail "SNAPSHOT_UPLOAD_HOST must be user@host or local"
+          [[ "$UPLOAD_DIR" =~ ^/[A-Za-z0-9._@/-]+$ ]] || fail "SNAPSHOT_UPLOAD_DIR must be an absolute folder path"
+          for x in "$INSTALLER_FILES_URL" "$REPORTS_URL"; do
+            h="${x#*://}"; h="${h%%/*}"; echo "::add-mask::$x"; echo "::add-mask::$h"; echo "::add-mask::${h%%:*}"
+          done
+          for x in "$UPLOAD_DIR" "${UPLOAD_HOST#*@}" "$UPLOAD_HOST"; do [[ "$x" == local ]] || echo "::add-mask::$x"; done
+
+          # ---- Both Jenkins servers ----------------------------------------------
+          [[ -n "${ZSOD_URL:-}" && -n "${ZSOD_USER:-}" && -n "${ZSOD_TOKEN:-}" ]] \
+            || fail "the zsod Jenkins is not set up (secrets ZSOD_JENKINS_URL, ZSOD_JENKINS_USER, ZSOD_JENKINS_TOKEN)"
+          NETRC=$(mktemp); chmod 600 "$NETRC"; trap 'rm -f "$NETRC"' EXIT
+          host_of() { local h="${1#*://}"; h="${h%%/*}"; echo "${h%%:*}"; }
+          ZB="${ZSOD_URL%/}"; ZH=$(host_of "$ZB")
+          for x in "$ZB" "$ZH"; do echo "::add-mask::$x"; done
+          printf 'machine %s login %s password %s\n' "$ZH" "$ZSOD_USER" "$ZSOD_TOKEN" > "$NETRC"
+          ZO="--noproxy $ZH --netrc-file $NETRC"
+          WO=(--noproxy '*')                      # the installer and reports servers (internal, no login)
+          jpath() { echo "job/${1//\//\/job\/}"; }
+
+          # Start a job; prints its queue item address.
+          jk_start() {   # base curl-options job name=value...
+            local BASE="$1" OPTS="$2" JOB="$3" JAR HDR CR F C CODE Q kv
+            shift 3
+            local ARGS=()
+            for kv in "$@"; do ARGS+=(--data-urlencode "$kv"); done
+            JAR=$(mktemp); HDR=$(mktemp)
+            CR=$(curl -sf $OPTS -c "$JAR" "${BASE}/crumbIssuer/api/json" || true)
+            F=$(echo "$CR" | jq -r '.crumbRequestField // empty' 2>/dev/null || true)
+            C=$(echo "$CR" | jq -r '.crumb // empty' 2>/dev/null || true)
+            CODE=$(curl -s $OPTS -b "$JAR" -c "$JAR" -D "$HDR" -o /dev/null -w '%{http_code}' -X POST \
+                     ${F:+-H "$F: $C"} "${ARGS[@]}" "${BASE}/$(jpath "$JOB")/buildWithParameters" || true)
+            Q=$(grep -i '^location:' "$HDR" | grep -oE 'queue/item/[0-9]+' | head -n 1 || true)
+            rm -f "$JAR" "$HDR"
+            if [[ "$CODE" != "201" || -z "$Q" ]]; then echo "could not start ${JOB} (HTTP ${CODE})" >&2; return 1; fi
+            echo "${BASE}/${Q}"
+          }
+          # The build a queue item became: a number, empty = still waiting, X = cancelled.
+          jk_queued() {   # curl-options queue-address
+            local J
+            J=$(curl -sf $1 "${2}/api/json" || true)
+            [[ -n "$J" ]] || { echo ""; return; }
+            if [[ "$(echo "$J" | jq -r '.cancelled // false')" == "true" ]]; then echo "X"; return; fi
+            echo "$J" | jq -r '.executable.number // empty'
+          }
+          # RUNNING while it runs, then its result (SUCCESS, FAILURE, ...); ? = unreadable.
+          jk_state() {   # base curl-options job number
+            local J
+            J=$(curl -sf $2 "${1}/$(jpath "$3")/${4}/api/json?tree=building,result" || true)
+            [[ -n "$J" ]] || { echo "?"; return; }
+            if [[ "$(echo "$J" | jq -r '.building')" == "true" ]]; then echo "RUNNING"; else echo "$J" | jq -r '.result // "?"'; fi
+          }
+          jk_params() {   # base curl-options job -> its parameter names, one per line
+            curl -sf $2 "${1}/$(jpath "$3")/api/json?tree=property%5BparameterDefinitions%5Bname%5D%5D" \
+              | jq -r '.property[]?.parameterDefinitions[]?.name' 2>/dev/null || true
+          }
+          # Waits for one job started with jk_start; prints build-number result.
+          jk_run() {   # base curl-options job minutes name=value...
+            local BASE="$1" OPTS="$2" JOB="$3" MIN="$4" Q N="" S END
+            shift 4
+            Q=$(jk_start "$BASE" "$OPTS" "$JOB" "$@") || return 1
+            END=$(( $(date +%s) + MIN * 60 ))
+            while (( $(date +%s) < END )); do
+              if [[ -z "$N" ]]; then
+                N=$(jk_queued "$OPTS" "$Q")
+                [[ "$N" == "X" ]] && { echo "- cancelled"; return 0; }
+              fi
+              if [[ -n "$N" ]]; then
+                S=$(jk_state "$BASE" "$OPTS" "$JOB" "$N")
+                if [[ "$S" != "RUNNING" && "$S" != "?" ]]; then echo "$N $S"; return 0; fi
+              fi
+              sleep 15
+            done
+            echo "${N:--} TIMEOUT"
+          }
+
+          curl -sf $ZO -o /dev/null "${ZB}/api/json" \
+            || fail "cannot reach the zsod Jenkins, or its user/token is wrong (secrets ZSOD_JENKINS_*)"
+
+          # A job that does not have the parameters we set would quietly do
+          # something else (build next, or publish for real): refuse instead.
+          has_param() { grep -qx "$1" <<< "$2"; }
+          declare -A NEED_JOB
+          for f in "${FAMS[@]}"; do NEED_JOB[${FAM_JOB[$f]}]=1; done
+          if [[ -z "${IN_INSTALLERS:-}" ]]; then
+            for j in "${!NEED_JOB[@]}"; do
+              PN=$(jk_params "$ZB" "$ZO" "$j")
+              has_param TI_ZEPHYR_BRANCH "$PN" || fail "installer job ${j} not found, or it has no TI_ZEPHYR_BRANCH parameter"
+            done
+          fi
+          PN=$(jk_params "$ZB" "$ZO" "$SNAPSHOT_PUBLISH_JOB")
+          has_param SNAPSHOT_JSON "$PN" || fail "publish job ${SNAPSHOT_PUBLISH_JOB} not found, or it has no SNAPSHOT_JSON parameter"
+          if [[ "$DRY" == "true" ]]; then
+            has_param DRY_RUN "$PN" || fail "publish job ${SNAPSHOT_PUBLISH_JOB} has no DRY_RUN parameter, so a dry run is not possible"
+          fi
+          # The runner must be able to copy snapshot.json: checked before any installer starts.
+          SSHO=(-o BatchMode=yes -o ConnectTimeout=20)
+          if [[ "$UPLOAD_HOST" != "local" ]]; then
+            ssh "${SSHO[@]}" "$UPLOAD_HOST" true \
+              || fail "the runner cannot ssh to SNAPSHOT_UPLOAD_HOST (its ssh key must be allowed there, and the host known)"
+          fi
+
+          # ---- The nightly's test reports (checked before any installer starts) ---
+          declare -A HAVE_FAM; KEEP=(); LEFT_OUT=""
+          for i in "${!B_RES[@]}"; do
+            U="${REPORTS_URL%/}/${RUN_TYPE}/${RUN_TAG}/${B_DIR[$i]}"
+            if curl -sf -r 0-0 "${WO[@]}" -o /dev/null "${U}/report.html" && curl -sf -r 0-0 "${WO[@]}" -o /dev/null "${U}/log.html"; then
+              KEEP+=("$i"); HAVE_FAM[${B_FAM[$i]}]=1
+              echo "reports of ${B_NAME[$i]}: found"
+            elif ignored "${B_RES[$i]}"; then
+              LEFT_OUT="${LEFT_OUT} ${B_NAME[$i]}"
+              echo "reports of ${B_NAME[$i]}: missing, left out (ignore list)"
+            else
+              fail "the nightly has no report.html/log.html for ${B_NAME[$i]} (\`${RUN_TYPE}/${RUN_TAG}/${B_DIR[$i]}/\` on the reports server)"
+            fi
+          done
+          [[ ${#KEEP[@]} -gt 0 ]] || fail "no board has test reports in ${RUN_TAG}"
+          [[ -n "$LEFT_OUT" ]] && echo "Left out (no reports, on the ignore list):${LEFT_OUT}." >> "$SUM"
+          USE_FAMS=()
+          for f in "${FAMS[@]}"; do [[ -n "${HAVE_FAM[$f]:-}" ]] && USE_FAMS+=("$f"); done
+
+          # ---- Installers ---------------------------------------------------------
+          declare -A IB IR
+          soc_of() { local s="${1#zsod_}"; echo "${s%_zephyr_sdk}"; }
+          if [[ -n "${IN_INSTALLERS:-}" ]]; then
+            # Finished builds given by hand (manual run): soc=number ...
+            declare -A GIVEN
+            for kv in $IN_INSTALLERS; do
+              [[ "$kv" =~ ^([a-z0-9]+)=([0-9]+)$ ]] || fail "installer_builds: '${kv}' is not soc=number"
+              GIVEN[${BASH_REMATCH[1]}]="${BASH_REMATCH[2]}"
+            done
+            for f in "${USE_FAMS[@]}"; do
+              j="${FAM_JOB[$f]}"; s=$(soc_of "$j")
+              [[ -n "${GIVEN[$s]:-}" ]] || fail "installer_builds has no build for ${s}"
+              IB[$f]="${GIVEN[$s]}"; IR[$f]=$(jk_state "$ZB" "$ZO" "$j" "${IB[$f]}")
+            done
+            echo "Installers: the builds given in installer_builds." >> "$SUM"
+          else
+            declare -A QU
+            for f in "${USE_FAMS[@]}"; do
+              j="${FAM_JOB[$f]}"
+              QU[$f]=$(jk_start "$ZB" "$ZO" "$j" "TI_ZEPHYR_BRANCH=${TIZ_REF}") || fail "could not start the installer job ${j}"
+              echo "started ${j} with TI_ZEPHYR_BRANCH=${TIZ_REF}"
+            done
+            STARTED_AT=$(date -u +%H:%M)
+            # zephyr in an installer comes from ti-zephyr's west.yml, a branch:
+            # see now whether that branch has moved past the tested commit.
+            ZNOTE=""
+            if [[ "$Z_COMMIT" =~ ^[0-9a-f]{40}$ ]]; then
+              ZST=$(curl -sf -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/vnd.github+json" \
+                      "https://api.github.com/repos/${REPO}/compare/${Z_COMMIT}...${Z_NEXT}" | jq -r '"\(.status) \(.ahead_by)"' || echo "unknown 0")
+              case "${ZST%% *}" in
+                identical) ZNOTE="zephyr: \`${Z_NEXT}\` is still at the tested commit \`${Z_COMMIT:0:12}\`, so the installers have exactly the tested zephyr." ;;
+                ahead)     ZNOTE="**zephyr: \`${Z_NEXT}\` has ${ZST##* } commit(s) newer than the tested \`${Z_COMMIT:0:12}\`; the installers may include them** (their zephyr comes from ti-zephyr's west.yml, a branch)." ;;
+                *)         ZNOTE="zephyr: could not compare \`${Z_NEXT}\` with the tested commit (\`${ZST}\`)." ;;
+              esac
+            fi
+            [[ -n "$ZNOTE" ]] && echo "$ZNOTE" >> "$SUM"
+            END=$(( $(date +%s) + INSTALLER_WAIT_MINUTES * 60 )); LAST=0
+            while :; do
+              PENDING=0
+              for f in "${USE_FAMS[@]}"; do
+                [[ -n "${IR[$f]:-}" ]] && continue
+                if [[ -z "${IB[$f]:-}" ]]; then
+                  n=$(jk_queued "$ZO" "${QU[$f]}")
+                  if [[ "$n" == "X" ]]; then IR[$f]=CANCELLED; continue; fi
+                  [[ -n "$n" ]] && IB[$f]="$n"
+                fi
+                if [[ -n "${IB[$f]:-}" ]]; then
+                  st=$(jk_state "$ZB" "$ZO" "${FAM_JOB[$f]}" "${IB[$f]}")
+                  if [[ "$st" != "RUNNING" && "$st" != "?" ]]; then IR[$f]="$st"; echo "${FAM_JOB[$f]} #${IB[$f]}: $st"; continue; fi
+                fi
+                PENDING=$((PENDING + 1))
+              done
+              (( PENDING == 0 )) && break
+              if (( $(date +%s) >= END )); then
+                for f in "${USE_FAMS[@]}"; do [[ -n "${IR[$f]:-}" ]] || IR[$f]="NOT FINISHED in ${INSTALLER_WAIT_MINUTES} min"; done
+                break
+              fi
+              if (( $(date +%s) - LAST >= 120 )); then
+                LAST=$(date +%s); echo "waiting for ${PENDING} installer build(s) (started ${STARTED_AT} UTC)..."
+              fi
+              sleep 30
+            done
+          fi
+          BADI=""
+          for f in "${USE_FAMS[@]}"; do
+            [[ "${IR[$f]}" == "SUCCESS" ]] || BADI="${BADI}, ${f} (${FAM_JOB[$f]} #${IB[$f]:-?}: ${IR[$f]})"
+          done
+          if [[ -n "$BADI" ]]; then
+            { echo "Installer builds that did not succeed: ${BADI#, }."
+              echo "Fix them, then run the workflow by hand with snapshot_tag \`${TAG}\` (installer_builds can reuse the builds that passed)."; } >> "$SUM"
+            fail "an installer build did not succeed: ${BADI#, }"
+          fi
+
+          # The installer file of each build.
+          declare -A IP IFILE
+          for f in "${USE_FAMS[@]}"; do
+            D="${INSTALLER_FILES_URL%/}/${FAM_JOB[$f]}/${IB[$f]}/output/"
+            FILES=$(curl -sf "${WO[@]}" "$D" | grep -oE 'href="[^"/]*-linux-x64-installer\.run"' | sed 's/^href="//; s/"$//' | sort -u || true)
+            [[ $(echo "$FILES" | grep -c . || true) -eq 1 ]] \
+              || fail "expected one *-linux-x64-installer.run in ${FAM_JOB[$f]} #${IB[$f]} output, found: $(echo "${FILES:-none}" | paste -sd" " -)"
+            IP[$f]="${D}${FILES}"; IFILE[$f]="$FILES"
+            echo "installer ${f}: ${FAM_JOB[$f]} #${IB[$f]} ${FILES}"
+          done
+
+          # ---- snapshot.json ------------------------------------------------------
+          JSON="$RUNNER_TEMP/snapshot.json"
+          {
+            for f in "${USE_FAMS[@]}"; do printf 'F\t%s\t%s\n' "$f" "${IP[$f]}"; done
+            for i in "${KEEP[@]}"; do
+              U="${REPORTS_URL%/}/${RUN_TYPE}/${RUN_TAG}/${B_DIR[$i]}"
+              printf 'B\t%s\t%s\t%s\t%s\n' "${B_FAM[$i]}" "${B_NAME[$i]}" "${U}/report.html" "${U}/log.html"
+            done
+          } > "$RUNNER_TEMP/snapshot.tsv"
+          # jq builds it (the runner already needs jq; no python on the runner).
+          jq -Rn --arg name "$TAG" '
+            [inputs | split("\t")] as $rows
+            | {snapshot_name: $name,
+               families: [ $rows[] | select(.[0] == "F") | . as $f
+                 | {soc_family: $f[1], installer_path: $f[2],
+                    boards: [ $rows[] | select(.[0] == "B" and .[1] == $f[1])
+                              | {board: .[2], report_html: .[3], log_html: .[4]} ]} ]}' \
+            < "$RUNNER_TEMP/snapshot.tsv" > "$JSON" || fail "could not write snapshot.json"
+          echo "snapshot.json written: ${#USE_FAMS[@]} families, ${#KEEP[@]} boards"
+          { echo; echo "| SoC family | Installer build | Installer file | Boards (reports from \`${RUN_TAG}\`) |"
+            echo "|---|---|---|---|"
+            for f in "${USE_FAMS[@]}"; do
+              BL=""; for i in "${KEEP[@]}"; do [[ "${B_FAM[$i]}" == "$f" ]] && BL="${BL}, ${B_NAME[$i]}"; done
+              echo "| ${f} | ${FAM_JOB[$f]} #${IB[$f]} | \`${IFILE[$f]}\` | ${BL#, } |"
+            done; echo; } >> "$SUM"
+
+          # Put it on the reports web server, next to the nightly's run results,
+          # the same way the board jobs copy theirs.
+          UDIR="${UPLOAD_DIR%/}/${RUN_TYPE}/${RUN_TAG}"
+          if [[ "$UPLOAD_HOST" == "local" ]]; then
+            if ! { mkdir -p "$UDIR" && cp "$JSON" "${UDIR}/snapshot.json"; }; then
+              fail "could not copy snapshot.json into SNAPSHOT_UPLOAD_DIR"
+            fi
+          else
+            # The folder name is checked above and expanded here, before it is sent.
+            # shellcheck disable=SC2029
+            if ! { ssh "${SSHO[@]}" "$UPLOAD_HOST" "mkdir -p '${UDIR}'" \
+                   && scp -q "${SSHO[@]}" "$JSON" "${UPLOAD_HOST}:${UDIR}/snapshot.json"; }; then
+              fail "could not copy snapshot.json to SNAPSHOT_UPLOAD_HOST"
+            fi
+          fi
+          # Its link must serve exactly this file before the publish job is told about it.
+          JURL="${REPORTS_URL%/}/${RUN_TYPE}/${RUN_TAG}/snapshot.json"
+          SERVED="$RUNNER_TEMP/snapshot.served.json"; OKJ=""
+          for _ in 1 2 3 4 5 6; do
+            if curl -sf "${WO[@]}" -o "$SERVED" "$JURL" && cmp -s "$SERVED" "$JSON"; then OKJ=1; break; fi
+            sleep 10
+          done
+          [[ -n "$OKJ" ]] || fail "the reports server does not serve the copied snapshot.json (SNAPSHOT_UPLOAD_DIR and SNAPSHOT_REPORTS_URL must be the same folder)"
+          echo "snapshot.json copied next to the nightly's run results"
+          echo "snapshot.json: copied to the reports server, next to the nightly's run results." >> "$SUM"
+
+          # ---- Publish ------------------------------------------------------------
+          PARAMS=("SNAPSHOT_JSON=${JURL}")
+          has_param DRY_RUN "$(jk_params "$ZB" "$ZO" "$SNAPSHOT_PUBLISH_JOB")" && PARAMS+=("DRY_RUN=${DRY}")
+          R=$(jk_run "$ZB" "$ZO" "$SNAPSHOT_PUBLISH_JOB" "$PUBLISH_WAIT_MINUTES" "${PARAMS[@]}") \
+            || fail "could not start ${SNAPSHOT_PUBLISH_JOB}"
+          PCON=$(curl -sf $ZO "${ZB}/$(jpath "$SNAPSHOT_PUBLISH_JOB")/${R%% *}/consoleText" || true)
+          { echo; echo "Publish job ${SNAPSHOT_PUBLISH_JOB} #${R%% *}: **${R##* }**"
+            echo '```'
+            echo "$PCON" | grep -E '^(.{0,12} )?(Added |Installer: |Home page: |No site|DRY)' | sed -E 's/^[0-9:]{8} //' | head -n 40 | nolinks || true
+            echo '```'; } >> "$SUM"
+          [[ "${R##* }" == "SUCCESS" ]] || fail "${SNAPSHOT_PUBLISH_JOB} #${R%% *}: ${R##* }"
+          HOME_URL=$(echo "$PCON" | grep -oE 'Home page: http[^[:space:]]+' | head -n 1 | awk '{print $3}' || true)
+          if [[ "$DRY" == "true" ]]; then
+            echo "DRY RUN finished: nothing was published."
+            echo "**Dry run finished:** nothing was published. Check snapshot.json and the publish job's output above." >> "$SUM"
+          else
+            echo "Snapshot ${TAG} published"
+            echo "**Published.** See the CI/CD Snapshots home page${HOME_URL:+ (its link is in ${SNAPSHOT_PUBLISH_JOB} #${R%% *})}." >> "$SUM"
           fi
 
   rerun-approved:
