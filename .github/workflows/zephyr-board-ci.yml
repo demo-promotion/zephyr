@@ -19,10 +19,6 @@ on:
 
   workflow_dispatch:
     inputs:
-      dry_run:
-        description: 'Dry run: the promotion pushes nothing; a snapshot-only run publishes nothing'
-        type: boolean
-        default: true
       zephyr_next_branch:
         description: 'Promotion: zephyr branch to promote from (empty = NEXT_BRANCH)'
         type: string
@@ -77,6 +73,15 @@ env:
   TAG_PROMOTIONS: 'true'
   SNAPSHOT_VERSION: ''
 
+  # At each promotion, one more commit on the ti-zephyr main branch: in its
+  # west.yml the zephyr entry gets "revision: <promotion tag>", so ti-zephyr
+  # main and its tag bring exactly the zephyr that was tested with it. The
+  # ti-zephyr tag goes on that commit. From the second promotion on, main ends
+  # in last week's such commit, which next does not have: the new one then has
+  # two parents (main and the tested commit), so main still only moves
+  # forwards. Needs TAG_PROMOTIONS. 'false' = fast-forward only, as before.
+  PIN_ZEPHYR_IN_TIZ: 'true'
+
   # Boards the weekly promotion does not check, for a board with a known
   # problem. Set in Settings -> Secrets and variables -> Actions -> Variables
   # -> PROMOTION_IGNORE_BOARDS (names as in the nightly's BOARD_RESULT lines,
@@ -93,11 +98,8 @@ env:
   # job that publishes the CI/CD Snapshots pages. The server addresses, the
   # board table and the login for the installer Jenkins are kept in that
   # Jenkins job, not here. While SNAPSHOT_ENABLED is not 'true' nothing is
-  # started. While SNAPSHOT_DRY_RUN is 'true' the publish job runs with
-  # DRY_RUN and publishes nothing. A manual run with snapshot_tag follows its
-  # own dry_run box.
+  # started. A manual run with snapshot_tag publishes the snapshot of that tag.
   SNAPSHOT_ENABLED: 'true'
-  SNAPSHOT_DRY_RUN: 'false'
   SNAPSHOT_JOB: 'ZEPHYR_DOCKER/Zephyr_CICD_Snapshot'
   SNAPSHOT_WAIT_MINUTES: '240'      # installers (up to 2 h) + publish (up to 1 h) + time in the queue
 
@@ -1131,8 +1133,9 @@ jobs:
     if: (github.event_name == 'schedule' && github.event.schedule == '30 0 * * 1') || (github.event_name == 'workflow_dispatch' && inputs.snapshot_tag == '')
     runs-on: [self-hosted, Linux, X64]          # the self-hosted runner that can reach Jenkins
     timeout-minutes: 30
+    # GITHUB_TOKEN only reads here: every push and tag uses the App token.
     permissions:
-      contents: write
+      contents: read
     outputs:
       snapshot: ${{ steps.promote.outputs.snapshot }}
       tag: ${{ steps.promote.outputs.tag }}
@@ -1149,11 +1152,10 @@ jobs:
       REPO: ${{ github.repository }}
       GH_TOKEN: ${{ github.token }}
       # The promotion GitHub App pushes both main branches: installed on both
-      # repositories with Contents read and write, and on the bypass list of
+      # repositories with Contents and Workflows read and write, and on the bypass list of
       # both protected main branches. GITHUB_TOKEN cannot reach ti-zephyr and
       # cannot bypass branch protection. Not set up = nothing is pushed.
       PROMO_APP_CLIENT_ID: ${{ secrets.PROMOTION_APP_CLIENT_ID }}
-      DRY_RUN: ${{ inputs.dry_run }}
       # A manual run can override the branches; empty = the defaults above.
       IN_NEXT: ${{ inputs.zephyr_next_branch }}
       IN_MAIN: ${{ inputs.zephyr_main_branch }}
@@ -1164,8 +1166,8 @@ jobs:
     steps:
       # A token for every repository the App is installed on (zephyr and
       # ti-zephyr only). It lasts at most 1 hour and is revoked when the job ends.
-      # It asks for Contents write: an App that does not have it fails here,
-      # with GitHub's reason, before anything is read or pushed.
+      # It asks for Contents and Workflows write: an App that does not have
+      # them fails here, with GitHub's reason, before anything is read or pushed.
       - name: Get a token from the promotion GitHub App
         id: app
         if: env.PROMO_APP_CLIENT_ID != ''
@@ -1177,6 +1179,9 @@ jobs:
           private-key: ${{ secrets.PROMOTION_APP_KEY }}
           owner: ${{ github.repository_owner }}
           permission-contents: write
+          # Moving main over commits that change files in .github/workflows/
+          # needs this too; GitHub refuses that move without it.
+          permission-workflows: write
 
       - name: Find the newest all-green nightly and fast-forward both mains
         id: promote
@@ -1299,6 +1304,40 @@ jobs:
           T_MAIN_SHA=$(gh_get "$T_TOKEN" "${T_API}/git/ref/heads/${T_MAIN}" | jq -r '.object.sha')
           [[ "$T_MAIN_SHA" =~ ^[0-9a-f]{40}$ ]] || { echo "ERROR: cannot read ti-zephyr ${T_MAIN}"; exit 1; }
           echo "zephyr ${Z_MAIN} is at ${Z_MAIN_SHA:0:12}, ti-zephyr ${T_MAIN} is at ${T_MAIN_SHA:0:12}"
+
+          # The ti-zephyr west.yml commit (PIN_ZEPHYR_IN_TIZ). Its first line
+          # starts with PIN_MARK; its last parent is the ti-zephyr commit tested.
+          PIN=""
+          [[ "${PIN_ZEPHYR_IN_TIZ:-true}" == "true" && "${TAG_PROMOTIONS:-true}" == "true" ]] && PIN=1
+          PIN_MARK="ci: pin zephyr to "
+          # zephyr's revision in a west.yml (stdin): the revision line of the
+          # project named zephyr.
+          zephyr_rev() {
+            awk '/^[ \t]*- name:/ { z = ($0 ~ /^[ \t]*- name:[ \t]*zephyr[ \t]*$/) }
+                 /^[ \t]*self:/ { z = 0 }
+                 z && /^[ \t]*revision:/ { sub(/^[ \t]*revision:[ \t]*/, ""); sub(/[ \t]*(#.*)?$/, ""); print; exit }'
+          }
+          # The same west.yml with that revision set to $1. Fails unless
+          # exactly that one line changed.
+          pin_text() {
+            awk -v rev="$1" '
+              /^[ \t]*- name:/ { z = ($0 ~ /^[ \t]*- name:[ \t]*zephyr[ \t]*$/) }
+              /^[ \t]*self:/ { z = 0 }
+              z && !d && /^[ \t]*revision:/ { match($0, /^[ \t]*revision:[ \t]*/); print substr($0, 1, RLENGTH) rev; d = 1; n++; next }
+              { print }
+              END { exit (n == 1 ? 0 : 1) }'
+          }
+          west_at() {   # api token commit -> west.yml at that commit
+            gh_get "$2" "${1}/contents/west.yml?ref=${3}" | jq -r '.content // empty' | base64 -d
+          }
+          T_MAIN_TESTED="$T_MAIN_SHA"
+          if [[ -n "$PIN" ]]; then
+            MC=$(gh_get "$T_TOKEN" "${T_API}/git/commits/${T_MAIN_SHA}" || true)
+            if [[ "$(echo "$MC" | jq -r '.message // ""' 2>/dev/null | head -n 1)" == "${PIN_MARK}"* ]]; then
+              T_MAIN_TESTED=$(echo "$MC" | jq -r '.parents[-1].sha // empty')
+              echo "ti-zephyr ${T_MAIN} ends in the west.yml commit of a promotion; it was tested as ${T_MAIN_TESTED:0:12}"
+            fi
+          fi
           echo
 
           JOB_PATH="job/${JENKINS_JOB//\//\/job\/}"
@@ -1355,7 +1394,7 @@ jobs:
             WT=$(echo "$CONSOLE" | grep -oE 'BUILD_TYPE: (NIGHTLY|DEV)' | head -n 1 | awk '{print $NF}' || true)
 
             # Reached what both mains already have: everything older is in them too.
-            if [[ "$C" == "$Z_MAIN_SHA" && "$TC" == "$T_MAIN_SHA" ]]; then
+            if [[ "$C" == "$Z_MAIN_SHA" && ( "$TC" == "$T_MAIN_SHA" || "$TC" == "$T_MAIN_TESTED" ) ]]; then
               STOP="both mains already have build #$N (zephyr ${C:0:12}, ti-zephyr ${TC:0:12}); nothing newer has passed on every board"
               # A run that stopped half-way through tagging this pair is finished below.
               if [[ "${TAG_PROMOTIONS:-true}" == "true" && -n "$RT" ]]; then
@@ -1413,8 +1452,6 @@ jobs:
           REPORT_ONLY=""
           if [[ "${PROMOTION_ENABLED:-false}" != "true" ]]; then
             REPORT_ONLY="PROMOTION_ENABLED is not 'true': reporting only, nothing pushed."
-          elif [[ "${DRY_RUN:-false}" == "true" ]]; then
-            REPORT_ONLY="DRY RUN: nothing was pushed."
           fi
           SNAP_TAG=""
           if [[ "${TAG_PROMOTIONS:-true}" == "true" ]]; then SNAP_TAG="cicd.${VERSION}.${PICK_RT#cicd_zephyr_}"; fi
@@ -1473,7 +1510,90 @@ jobs:
           }
 
           check "zephyr"    "$Z_API" "$Z_TOKEN" "$P_TOKEN" "$Z_NEXT" "$Z_MAIN" "$PICK"
-          check "ti-zephyr" "$T_API" "$T_TOKEN" "$P_TOKEN" "$T_NEXT" "$T_MAIN" "$PICK_TIZ"
+          # ti-zephyr with PIN: main gets the west.yml commit on top. ST: push
+          # (a new west.yml commit is needed: PIN_PARENTS are its parents), same
+          # (main is already that commit for this tag), fail. Main may be ahead
+          # of next only by earlier promotions' west.yml commits.
+          PIN_PARENTS=""; PIN_KIND=""; PIN_SHA=""; PIN_OLD_REV=""
+          check_pin() {   # api read-token push-token next main commit main-sha
+            local NAME="ti-zephyr" API="$1" TOK="$2" PTOK="$3" NEXT="$4" MAIN="$5" SHA="$6" MSHA="$7" S CJ XJ BAD FILES REV
+            if [[ ! "$SHA" =~ ^[0-9a-f]{40}$ ]]; then
+              ST[$NAME]=fail; WHY[$NAME]="build #${PICK_BUILD} does not record which ${NAME} commit it tested"; return
+            fi
+            S=$(gh_get "$TOK" "${API}/compare/${SHA}...${NEXT}" | jq -r '.status' || true)
+            if [[ "$S" != "ahead" && "$S" != "identical" ]]; then
+              ST[$NAME]=fail; WHY[$NAME]="tested commit \`${SHA:0:12}\` is not on \`${NEXT}\` any more (\`${S:-unreadable}\`)"; return
+            fi
+            CJ=$(gh_get "$TOK" "${API}/compare/${MAIN}...${SHA}" || true)
+            S=$(echo "$CJ" | jq -r '.status // empty' 2>/dev/null || true)
+            case "$S" in
+              ahead|identical)
+                # main has nothing next lacks: the west.yml commit goes on the tested commit.
+                PIN_PARENTS="$SHA"; PIN_KIND="ff"
+                AHEADN[$NAME]=$(echo "$CJ" | jq -r '.ahead_by // "?"') ;;
+              behind|diverged)
+                # main has commits the tested one has not: only west.yml commits of promotions are allowed.
+                XJ=$(gh_get "$TOK" "${API}/compare/${SHA}...${MAIN}" || true)
+                if [[ -z "$XJ" ]]; then
+                  ST[$NAME]=fail; WHY[$NAME]="cannot read what \`${MAIN}\` has that \`${SHA:0:12}\` has not"; return
+                fi
+                BAD=$(echo "$XJ" | jq -r --arg m "$PIN_MARK" '[.commits[]? | select((.commit.message // "") | startswith($m) | not) | .sha[0:12]] | join(", ")')
+                FILES=$(echo "$XJ" | jq -r '[.files[]?.filename] | unique | join(", ")')
+                if [[ -n "$BAD" || ( -n "$FILES" && "$FILES" != "west.yml" ) ]]; then
+                  ST[$NAME]=fail
+                  WHY[$NAME]="\`${MAIN}\` has changes that are not on \`${NEXT}\` and are not the promotion's west.yml commits${BAD:+ (commits ${BAD})}${FILES:+ (files ${FILES})}; main is changed only by the CI, so a person must sort this out"
+                  return
+                fi
+                if [[ "$S" == behind ]]; then
+                  # main is the tested commit plus west.yml commits: done if it is pinned to this tag.
+                  REV=$(west_at "$API" "$TOK" "$MSHA" | zephyr_rev || true)
+                  if [[ "$REV" == "$SNAP_TAG" ]]; then ST[$NAME]=same; return; fi
+                  PIN_PARENTS="$MSHA"; PIN_KIND="top"; AHEADN[$NAME]=0
+                else
+                  PIN_PARENTS="$MSHA $SHA"; PIN_KIND="join"
+                  AHEADN[$NAME]=$(echo "$CJ" | jq -r '.ahead_by // "?"')
+                fi ;;
+              *)
+                ST[$NAME]=fail; WHY[$NAME]="cannot compare \`${MAIN}\` with the tested commit (\`${S:-unreadable}\`)"; return ;;
+            esac
+            if [[ -z "$REPORT_ONLY" && -z "$PTOK" ]]; then
+              ST[$NAME]=fail; WHY[$NAME]="no token with write access (set up the promotion GitHub App: secrets PROMOTION_APP_CLIENT_ID and PROMOTION_APP_KEY)"; return
+            fi
+            PIN_OLD_REV=$(west_at "$API" "$TOK" "$SHA" | zephyr_rev || true)
+            if [[ -z "$PIN_OLD_REV" ]]; then
+              ST[$NAME]=fail; WHY[$NAME]="west.yml at the tested commit \`${SHA:0:12}\` has no revision line in its zephyr entry"; return
+            fi
+            ST[$NAME]=push
+          }
+          # Makes the west.yml commit (not on any branch yet): the tested
+          # commit's files, zephyr's revision set to the tag. Sets PIN_SHA.
+          make_pin() {   # api push-token tested-commit
+            local API="$1" PTOK="$2" SHA="$3" OLD NEW BLOB BASE TREE MSG PJ PA
+            post() { curl -s -X POST -H "Authorization: Bearer $PTOK" -H "Accept: application/vnd.github+json" "${API}/$1" -d "$2" | jq -r '.sha // empty' || true; }
+            OLD=$(west_at "$API" "$PTOK" "$SHA" || true)
+            NEW=$(printf '%s\n' "$OLD" | pin_text "$SNAP_TAG") || { echo "west.yml at ${SHA:0:12}: no zephyr revision line to change"; return 1; }
+            BLOB=$(post git/blobs "$(jq -n --arg c "$NEW" '{content: ($c + "\n"), encoding: "utf-8"}')")
+            BASE=$(gh_get "$PTOK" "${API}/git/commits/${SHA}" | jq -r '.tree.sha // empty' || true)
+            [[ -n "$BLOB" && -n "$BASE" ]] || { echo "could not prepare the west.yml commit (blob '${BLOB}', tree '${BASE}')"; return 1; }
+            TREE=$(post git/trees "$(jq -n --arg b "$BASE" --arg s "$BLOB" '{base_tree: $b, tree: [{path: "west.yml", mode: "100644", type: "blob", sha: $s}]}')")
+            MSG=$(printf '%s%s\n\nwest.yml: zephyr revision %s -> %s, the zephyr commit %s that\nJenkins nightly build #%s (run %s) tested together with ti-zephyr\n%s. Made by the weekly promotion; the ti-zephyr tag %s is on\nthis commit, so it brings exactly the tested zephyr.\n\nTested ti-zephyr commit: %s\n' \
+                    "$PIN_MARK" "$SNAP_TAG" "$PIN_OLD_REV" "$SNAP_TAG" "${PICK:0:12}" "$PICK_BUILD" "$PICK_RT" "${SHA:0:12}" "$SNAP_TAG" "$SHA")
+            read -r -a PA <<< "$PIN_PARENTS"
+            PJ=$(printf '%s\n' "${PA[@]}" | jq -R . | jq -sc .)
+            PIN_SHA=$(post git/commits "$(jq -n --arg m "$MSG" --arg t "$TREE" --argjson p "$PJ" '{message: $m, tree: $t, parents: $p}')")
+            [[ "$PIN_SHA" =~ ^[0-9a-f]{40}$ ]] || { echo "could not create the west.yml commit (tree '${TREE}')"; PIN_SHA=""; return 1; }
+            echo "west.yml commit ${PIN_SHA:0:12}: zephyr ${PIN_OLD_REV} -> ${SNAP_TAG} (parents: ${PIN_PARENTS})"
+          }
+
+          if [[ -n "$PIN" ]]; then
+            check_pin "$T_API" "$T_TOKEN" "$P_TOKEN" "$T_NEXT" "$T_MAIN" "$PICK_TIZ" "$T_MAIN_SHA"
+          else
+            check "ti-zephyr" "$T_API" "$T_TOKEN" "$P_TOKEN" "$T_NEXT" "$T_MAIN" "$PICK_TIZ"
+          fi
+          # Where the ti-zephyr tag goes: the tested commit, or with PIN the
+          # west.yml commit (main itself when it is already that commit).
+          T_TAG_AT="$PICK_TIZ"
+          [[ -n "$PIN" && "${ST[ti-zephyr]:-}" == same ]] && T_TAG_AT="$T_MAIN_SHA"
 
           # Both repositories get the tag, also one whose main is already there.
           # A tag is never moved: one on another commit stops the promotion.
@@ -1482,7 +1602,9 @@ jobs:
             for NAME in zephyr ti-zephyr; do
               [[ "${ST[$NAME]}" == fail ]] && continue
               if [[ "$NAME" == zephyr ]]; then X=$(tag_commit "$Z_API" "$Z_TOKEN" "$SNAP_TAG"); W="$PICK"
-              else X=$(tag_commit "$T_API" "$T_TOKEN" "$SNAP_TAG"); W="$PICK_TIZ"; fi
+              else X=$(tag_commit "$T_API" "$T_TOKEN" "$SNAP_TAG"); W="$T_TAG_AT"
+                # A new west.yml commit gets the tag: none may exist yet.
+                [[ -n "$PIN" && "${ST[ti-zephyr]}" == push ]] && W="(the new west.yml commit)"; fi
               if [[ -z "$X" ]]; then TS[$NAME]=new
               elif [[ "$X" == "$W" ]]; then TS[$NAME]=tagged
               elif [[ "$X" == "?" ]]; then ST[$NAME]=fail; WHY[$NAME]="cannot read whether the tag \`${SNAP_TAG}\` exists"
@@ -1501,7 +1623,9 @@ jobs:
               make_tag "zephyr" "$Z_API" "$P_TOKEN" "$PICK" "$SNAP_TAG" "$(tag_msg "$Z_NEXT" "$Z_MAIN" "$PICK" ti-zephyr "$PICK_TIZ")" || RC=1
             fi
             if [[ "${TS[ti-zephyr]:-}" == new ]]; then
-              make_tag "ti-zephyr" "$T_API" "$P_TOKEN" "$PICK_TIZ" "$SNAP_TAG" "$(tag_msg "$T_NEXT" "$T_MAIN" "$PICK_TIZ" zephyr "$PICK")" || RC=1
+              TNOTE=""
+              [[ -n "$PIN" ]] && TNOTE=$(printf '\nThis tag is on the west.yml commit %s: the tested commit %s\nwith zephyr revision %s in west.yml.' "$T_TAG_AT" "${PICK_TIZ:0:12}" "$SNAP_TAG")
+              make_tag "ti-zephyr" "$T_API" "$P_TOKEN" "$T_TAG_AT" "$SNAP_TAG" "$(tag_msg "$T_NEXT" "$T_MAIN" "$PICK_TIZ" zephyr "$PICK")${TNOTE}" || RC=1
             fi
             [[ "${TS[zephyr]:-}"    == tagged ]] && echo "- **zephyr**: already tagged \`${SNAP_TAG}\`." >> "$GITHUB_STEP_SUMMARY"
             [[ "${TS[ti-zephyr]:-}" == tagged ]] && echo "- **ti-zephyr**: already tagged \`${SNAP_TAG}\`." >> "$GITHUB_STEP_SUMMARY"
@@ -1565,6 +1689,12 @@ jobs:
             { for NAME in zephyr ti-zephyr; do
                 if [[ "$NAME" == zephyr ]]; then M="$Z_MAIN"; C="$PICK"; else M="$T_MAIN"; C="$PICK_TIZ"; fi
                 if [[ "${ST[$NAME]}" == same ]]; then echo "- **${NAME}**: \`${M}\` already up to date."
+                elif [[ "$NAME" == ti-zephyr && -n "$PIN" ]]; then
+                  case "$PIN_KIND" in
+                    ff)   echo "- **${NAME}**: would move \`${M}\` to \`${C:0:12}\` (${AHEADN[$NAME]} commits) plus one commit setting west.yml's zephyr revision \`${PIN_OLD_REV}\` -> \`${SNAP_TAG}\`." ;;
+                    join) echo "- **${NAME}**: would add one commit on \`${M}\` with two parents (main and \`${C:0:12}\`, ${AHEADN[$NAME]} new commits from next) setting west.yml's zephyr revision \`${PIN_OLD_REV}\` -> \`${SNAP_TAG}\`." ;;
+                    *)    echo "- **${NAME}**: would add one commit on \`${M}\` setting west.yml's zephyr revision \`${PIN_OLD_REV}\` -> \`${SNAP_TAG}\`." ;;
+                  esac
                 else echo "- **${NAME}**: would fast-forward \`${M}\` to \`${C:0:12}\`, ${AHEADN[$NAME]} commits."; fi
               done
               [[ -n "$SNAP_TAG" ]] && echo "- Would tag both repositories \`${SNAP_TAG}\`, then start the snapshot (if SNAPSHOT_ENABLED is 'true')."
@@ -1591,9 +1721,25 @@ jobs:
             echo "- **${NAME}**: \`${MAIN}\` fast-forwarded to \`${SHA:0:12}\` (${AHEADN[$NAME]} commits)." >> "$GITHUB_STEP_SUMMARY"
             PUSHED="${PUSHED} ${NAME}"
           }
+          # The west.yml commit is made before anything moves: if it cannot be
+          # made, neither main changes.
+          if [[ -n "$PIN" && "${ST[ti-zephyr]}" == push ]]; then
+            if ! make_pin "$T_API" "$P_TOKEN" "$PICK_TIZ"; then
+              echo "NOT PROMOTING: the ti-zephyr west.yml commit could not be made; nothing was pushed."
+              echo "**Nothing promoted.** The ti-zephyr west.yml commit (zephyr revision \`${SNAP_TAG}\`) could not be made, so neither main moved. Run the workflow again; if it fails again, see the log." >> "$GITHUB_STEP_SUMMARY"
+              exit 1
+            fi
+            T_TAG_AT="$PIN_SHA"
+          fi
           [[ "${ST[zephyr]}" == push ]] && push "zephyr" "$Z_API" "$P_TOKEN" "$Z_MAIN" "$PICK"
           if [[ -z "$FAILED" && "${ST[ti-zephyr]}" == push ]]; then
-            push "ti-zephyr" "$T_API" "$P_TOKEN" "$T_MAIN" "$PICK_TIZ"
+            if [[ -n "$PIN" ]]; then
+              push "ti-zephyr" "$T_API" "$P_TOKEN" "$T_MAIN" "$PIN_SHA"
+              JOINTXT=""; [[ "$PIN_KIND" == join ]] && JOINTXT="; its parents are the old main and the tested commit"
+              [[ -z "$FAILED" ]] && echo "  (\`${PIN_SHA:0:12}\` = the tested \`${PICK_TIZ:0:12}\` plus west.yml's zephyr revision \`${PIN_OLD_REV}\` -> \`${SNAP_TAG}\`${JOINTXT})" >> "$GITHUB_STEP_SUMMARY"
+            else
+              push "ti-zephyr" "$T_API" "$P_TOKEN" "$T_MAIN" "$PICK_TIZ"
+            fi
           fi
           [[ "${ST[zephyr]}"    == same ]] && echo "- **zephyr**: \`${Z_MAIN}\` already up to date." >> "$GITHUB_STEP_SUMMARY"
           [[ "${ST[ti-zephyr]}" == same ]] && echo "- **ti-zephyr**: \`${T_MAIN}\` already up to date." >> "$GITHUB_STEP_SUMMARY"
@@ -1645,7 +1791,6 @@ jobs:
       IN_TIZ_REF: ${{ inputs.snapshot_ti_zephyr_ref }}
       IN_INSTALLERS: ${{ inputs.installer_builds }}
       IN_IGNORE: ${{ inputs.ignore_boards }}
-      IN_DRY: ${{ inputs.dry_run }}
       IN_NEXT: ${{ inputs.zephyr_next_branch }}
     steps:
       - name: Build the installers, write snapshot.json and publish the snapshot (Jenkins)
@@ -1660,17 +1805,14 @@ jobs:
           # ---- What to publish ------------------------------------------------
           if [[ -n "${IN_TAG:-}" ]]; then
             TAG="$IN_TAG"; TIZ_REF="${IN_TIZ_REF:-}"; Z_COMMIT=""; RUN_TYPE=NIGHTLY
-            # A manual run publishes for real only when its dry_run box is unticked.
-            DRY=true; [[ "${IN_DRY:-true}" == "false" ]] && DRY=false
             IGN_RAW="${IN_IGNORE:-${PROMOTION_IGNORE_BOARDS:-}}"; WHO="manual run (snapshot only)"
           else
             TAG="${P_TAG:-}"; TIZ_REF=""; Z_COMMIT="${P_ZEPHYR:-}"; RUN_TYPE="${P_RUN_TYPE:-NIGHTLY}"
-            DRY="${SNAPSHOT_DRY_RUN:-true}"; IGN_RAW="${P_IGNORED:-}"; WHO="promotion of Jenkins nightly build #${P_BUILD:-?}"
+            IGN_RAW="${P_IGNORED:-}"; WHO="promotion of Jenkins nightly build #${P_BUILD:-?}"
             IN_INSTALLERS=""
           fi
           [[ "$IGN_RAW" == "none" ]] && IGN_RAW=""
           IGNORE=$(echo "$IGN_RAW" | tr 'A-Z,' 'a-z ' | xargs || true)
-          [[ "$DRY" == "true" ]] || DRY=false
           [[ "$RUN_TYPE" =~ ^(NIGHTLY|DEV)$ ]] || RUN_TYPE=NIGHTLY
           if [[ ! "$TAG" =~ ^cicd\.v[0-9]+\.[0-9]+\.[0-9]+\.([0-9]{12})$ ]]; then
             fail "not a snapshot tag: '${TAG}' (expected for example cicd.v4.4.0.202612141940)"
@@ -1695,7 +1837,7 @@ jobs:
               fi
             fi
           fi
-          echo "snapshot ${TAG}: nightly run ${RUN_TAG} (${RUN_TYPE}), publish DRY_RUN=${DRY}"
+          echo "snapshot ${TAG}: nightly run ${RUN_TAG} (${RUN_TYPE})"
           { echo "### CI/CD snapshot \`${TAG}\`"; echo
             echo "Started by: ${WHO}. Test reports: nightly run \`${RUN_TAG}\`. Installers built from ti-zephyr \`${TIZ_REF:-$TAG}\`."
             echo "Done by the Jenkins job \`${SNAPSHOT_JOB##*/}\`: it builds the installers, writes snapshot.json, copies it next to the test reports and starts the publish job."
@@ -1722,13 +1864,27 @@ jobs:
           PN=$(curl -sf $JOPTS "${URL}/${JOB_PATH}/api/json?tree=property%5BparameterDefinitions%5Bname%5D%5D" \
                  | jq -r '.property[]?.parameterDefinitions[]?.name' 2>/dev/null || true)
           [[ -n "$PN" ]] || fail "the Jenkins job ${SNAPSHOT_JOB} is not there (or this Jenkins user cannot see it)"
-          for p in SNAPSHOT_TAG TI_ZEPHYR_REF RUN_TAG RUN_TYPE IGNORE_BOARDS INSTALLER_BUILDS DRY_RUN; do
+          for p in SNAPSHOT_TAG TI_ZEPHYR_REF RUN_TAG RUN_TYPE IGNORE_BOARDS INSTALLER_BUILDS; do
             grep -qx "$p" <<< "$PN" || fail "the Jenkins job ${SNAPSHOT_JOB} has no ${p} parameter: put the current Zephyr_CICD_Snapshot.Jenkinsfile in it"
           done
+          # An older version of the job had a dry run, on by default: it would publish nothing.
+          if grep -qx DRY_RUN <<< "$PN"; then
+            fail "the Jenkins job ${SNAPSHOT_JOB} is an older version (it has a DRY_RUN parameter): put the current Zephyr_CICD_Snapshot.Jenkinsfile in it"
+          fi
 
-          # zephyr in an installer comes from ti-zephyr's west.yml, a branch:
-          # see now whether that branch has moved past the tested commit.
-          if [[ -z "${IN_INSTALLERS:-}" && "$Z_COMMIT" =~ ^[0-9a-f]{40}$ ]]; then
+          # zephyr in an installer comes from ti-zephyr's west.yml. A promotion
+          # with PIN_ZEPHYR_IN_TIZ sets it to the tag: then the installers have
+          # exactly the tested zephyr. Otherwise it is a branch: see whether that
+          # branch has moved past the tested commit.
+          ZREV=$(curl -sf -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/vnd.github+json" \
+                   "https://api.github.com/repos/${TIZ_REPO}/contents/west.yml?ref=${TIZ_REF:-$TAG}" \
+                 | jq -r '.content // empty' | base64 -d \
+                 | awk '/^[ \t]*- name:/ { z = ($0 ~ /^[ \t]*- name:[ \t]*zephyr[ \t]*$/) }
+                        /^[ \t]*self:/ { z = 0 }
+                        z && /^[ \t]*revision:/ { sub(/^[ \t]*revision:[ \t]*/, ""); sub(/[ \t]*(#.*)?$/, ""); print; exit }' || true)
+          if [[ -z "${IN_INSTALLERS:-}" && "$ZREV" == "$TAG" ]]; then
+            echo "zephyr: ti-zephyr \`${TIZ_REF:-$TAG}\` names zephyr \`${TAG}\` in its west.yml, so the installers have exactly the tested zephyr." >> "$SUM"
+          elif [[ -z "${IN_INSTALLERS:-}" && "$Z_COMMIT" =~ ^[0-9a-f]{40}$ ]]; then
             ZST=$(curl -sf -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/vnd.github+json" \
                     "https://api.github.com/repos/${REPO}/compare/${Z_COMMIT}...${Z_NEXT}" | jq -r '"\(.status) \(.ahead_by)"' || echo "unknown 0")
             case "${ZST%% *}" in
@@ -1747,7 +1903,7 @@ jobs:
                    --data-urlencode "SNAPSHOT_TAG=${TAG}" --data-urlencode "TI_ZEPHYR_REF=${TIZ_REF}" \
                    --data-urlencode "RUN_TAG=${RUN_TAG}" --data-urlencode "RUN_TYPE=${RUN_TYPE}" \
                    --data-urlencode "IGNORE_BOARDS=${IGNORE}" --data-urlencode "INSTALLER_BUILDS=${IN_INSTALLERS:-}" \
-                   --data-urlencode "DRY_RUN=${DRY}" --data-urlencode "CHECK_ONLY=false" \
+                   --data-urlencode "CHECK_ONLY=false" \
                    "${URL}/${JOB_PATH}/buildWithParameters" || true)
           Q=$(grep -i '^location:' "$HDR" | grep -oE 'queue/item/[0-9]+' | head -n 1 || true)
           rm -f "$JAR" "$HDR"
@@ -1779,7 +1935,7 @@ jobs:
           { echo; echo "Jenkins job \`${JOB_SHORT}\` #${N:-?}: **${RES}**"; } >> "$SUM"
           echo "${JOB_SHORT} #${N:-?}: ${RES}"
           [[ "$RES" == "SUCCESS" ]] || { echo "ERROR: ${JOB_SHORT} #${N:-?}: ${RES} (its console in Jenkins has the details)"; exit 1; }
-          if [[ "$DRY" == "true" ]]; then echo "DRY RUN finished: nothing was published."; else echo "Snapshot ${TAG} published"; fi
+          echo "Snapshot ${TAG} published"
 
   rerun-approved:
     name: Re-run board tests approved late
