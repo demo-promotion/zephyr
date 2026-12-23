@@ -20,19 +20,19 @@ on:
   workflow_dispatch:
     inputs:
       zephyr_next_branch:
-        description: 'Promotion: zephyr branch to promote from (empty = NEXT_BRANCH)'
+        description: 'Promotion: zephyr branch to promote from (empty = variable PROMOTION_ZEPHYR_NEXT_BRANCH, else NEXT_BRANCH in this file)'
         type: string
         default: ''
       zephyr_main_branch:
-        description: 'Promotion: zephyr branch to fast-forward (empty = MAIN_BRANCH)'
+        description: 'Promotion: zephyr branch to fast-forward (empty = variable PROMOTION_ZEPHYR_MAIN_BRANCH, else MAIN_BRANCH in this file)'
         type: string
         default: ''
       ti_zephyr_next_branch:
-        description: 'Promotion: ti-zephyr branch to promote from (empty = TIZ_NEXT_BRANCH)'
+        description: 'Promotion: ti-zephyr branch to promote from (empty = variable PROMOTION_TI_ZEPHYR_NEXT_BRANCH, else TIZ_NEXT_BRANCH in this file)'
         type: string
         default: ''
       ti_zephyr_main_branch:
-        description: 'Promotion: ti-zephyr branch to fast-forward (empty = TIZ_MAIN_BRANCH)'
+        description: 'Promotion: ti-zephyr branch to fast-forward (empty = variable PROMOTION_TI_ZEPHYR_MAIN_BRANCH, else TIZ_MAIN_BRANCH in this file)'
         type: string
         default: ''
       ignore_boards:
@@ -76,10 +76,13 @@ env:
   # At each promotion, one more commit on the ti-zephyr main branch: in its
   # west.yml the zephyr entry gets "revision: <promotion tag>", so ti-zephyr
   # main and its tag bring exactly the zephyr that was tested with it. The
-  # ti-zephyr tag goes on that commit. From the second promotion on, main ends
-  # in last week's such commit, which next does not have: the new one then has
-  # two parents (main and the tested commit), so main still only moves
-  # forwards. Needs TAG_PROMOTIONS. 'false' = fast-forward only, as before.
+  # ti-zephyr tag goes on that commit. Main is always the tested commit plus
+  # exactly ONE such commit: from the second promotion on, the new one
+  # replaces last week's (a force push of ti-zephyr main only, done only when
+  # main is the last promotion's tested commit plus the CI's own west.yml
+  # commits, and main has not moved since that check). Each replaced commit
+  # stays reachable through its tag. zephyr always fast-forwards.
+  # Needs TAG_PROMOTIONS. 'false' = fast-forward only, no west.yml commit.
   PIN_ZEPHYR_IN_TIZ: 'true'
 
   # Boards the weekly promotion does not check, for a board with a known
@@ -120,14 +123,19 @@ env:
   # requests waiting at once must not poll too often.
   POLL_SECONDS: '120'
 
-  # Promotion branches (a manual run can override each one). zephyr is this
-  # repository, ti-zephyr is TIZ_REPO; both are pushed with a short-lived token
-  # of the promotion GitHub App, and both or neither are promoted.
-  NEXT_BRANCH: 'v4.4.0-ti-next'
-  MAIN_BRANCH: 'v4.4.0-ti'
+  # Promotion branches. zephyr is this repository, ti-zephyr is TIZ_REPO; both
+  # are pushed with a short-lived token of the promotion GitHub App, and both
+  # or neither are promoted. Each branch is, in this order: a manual run's
+  # input; the repository variable named here (Settings -> Secrets and
+  # variables -> Actions -> Variables); the value written here. The tag
+  # version follows the zephyr main branch (v4.4.0-ti -> cicd.v4.4.0.<time>),
+  # so for a new version change the two zephyr branches, here or in the
+  # variables.
+  NEXT_BRANCH: ${{ vars.PROMOTION_ZEPHYR_NEXT_BRANCH || 'v4.4.0-ti-next' }}
+  MAIN_BRANCH: ${{ vars.PROMOTION_ZEPHYR_MAIN_BRANCH || 'v4.4.0-ti' }}
   TIZ_REPO: 'demo-promotion/ti-zephyr'
-  TIZ_NEXT_BRANCH: 'next'
-  TIZ_MAIN_BRANCH: 'main'
+  TIZ_NEXT_BRANCH: ${{ vars.PROMOTION_TI_ZEPHYR_NEXT_BRANCH || 'next' }}
+  TIZ_MAIN_BRANCH: ${{ vars.PROMOTION_TI_ZEPHYR_MAIN_BRANCH || 'main' }}
 
 permissions:
   contents: read
@@ -1310,23 +1318,68 @@ jobs:
           PIN=""
           [[ "${PIN_ZEPHYR_IN_TIZ:-true}" == "true" && "${TAG_PROMOTIONS:-true}" == "true" ]] && PIN=1
           PIN_MARK="ci: pin zephyr to "
-          # zephyr's revision in a west.yml (stdin): the revision line of the
-          # project named zephyr.
-          zephyr_rev() {
-            awk '/^[ \t]*- name:/ { z = ($0 ~ /^[ \t]*- name:[ \t]*zephyr[ \t]*$/) }
-                 /^[ \t]*self:/ { z = 0 }
-                 z && /^[ \t]*revision:/ { sub(/^[ \t]*revision:[ \t]*/, ""); sub(/[ \t]*(#.*)?$/, ""); print; exit }'
+          # west.yml (stdin): the zephyr project's revision (mode=rev), or the
+          # file with that revision set to rev (mode=pin; a zephyr entry with no
+          # revision line gets one under its name). Reads the zephyr entry's own
+          # keys in any order, with quotes or comments; only that one line
+          # changes. Exit 3: no projects list; 4: not exactly one project zephyr.
+          westpin() {
+            awk "$@" '
+            function indent(s) { match(s, /^ */); return RLENGTH }
+            function unq(s) {
+              sub(/^[ \t]+/, "", s); sub(/[ \t]+#.*$/, "", s); sub(/[ \t]+$/, "", s)
+              if (s ~ /^".*"$/ || s ~ /^\047.*\047$/) s = substr(s, 2, length(s) - 2)
+              return s
+            }
+            function keyof(i, ki,    s) {
+              s = L[i]
+              if (indent(s) == ki - 2 && s ~ /^ *- /) s = substr(s, ki - 1)      # "- key: v"
+              else if (indent(s) == ki) s = substr(s, ki + 1)
+              else return ""
+              sub(/^ *- */, "", s)
+              if (s !~ /^[A-Za-z_][A-Za-z0-9_-]*:/) return ""
+              sub(/:.*/, "", s); return s
+            }
+            function valof(i,    s) { s = L[i]; sub(/^[^:]*:/, "", s); return unq(s) }
+            { L[NR] = $0 }
+            END {
+              for (i = 1; i <= NR; i++) if (L[i] ~ /^ *projects:[ \t]*(#.*)?$/) { p = i; break }
+              if (!p) exit 3
+              pind = indent(L[p]); ii = -1; n = 0; zs = 0; ze = 0
+              for (i = p + 1; i <= NR + 1; i++) {
+                if (i <= NR && L[i] ~ /^[ \t]*(#.*)?$/) continue                   # blank or comment
+                li = (i <= NR) ? indent(L[i]) : -1
+                item = (i <= NR && L[i] ~ /^ *-( |$)/)
+                if (ii < 0 && item && li >= pind) ii = li
+                if (i > NR || li < ii || (li == ii && !item) || (ii < 0 && li <= pind)) { if (s) { E[n] = i - 1 } ; break }
+                if (item && li == ii) { if (s) E[n] = i - 1; n++; S[n] = i; s = i }
+              }
+              ki = ii + 2; found = 0
+              for (k = 1; k <= n; k++) {
+                nm = 0; rv = 0
+                for (i = S[k]; i <= E[k]; i++) {
+                  key = keyof(i, ki)
+                  if (key == "name") nm = i
+                  if (key == "revision") rv = i
+                }
+                if (nm && valof(nm) == "zephyr") { found++; zn = nm; zr = rv }
+              }
+              if (found != 1) exit 4
+              if (mode == "rev") { if (zr) print valof(zr); exit 0 }
+              for (i = 1; i <= NR; i++) {
+                if (i == zr) {
+                  s = L[i]; match(s, /revision:[ \t]*/); head = substr(s, 1, RSTART + RLENGTH - 1)
+                  tail = substr(s, RSTART + RLENGTH); c = ""
+                  if (match(tail, /[ \t]+#.*$/)) c = substr(tail, RSTART)
+                  print head rev c; continue
+                }
+                print L[i]
+                if (i == zn && !zr) { sp = ""; for (j = 0; j < ki; j++) sp = sp " "; print sp "revision: " rev }
+              }
+            }'
           }
-          # The same west.yml with that revision set to $1. Fails unless
-          # exactly that one line changed.
-          pin_text() {
-            awk -v rev="$1" '
-              /^[ \t]*- name:/ { z = ($0 ~ /^[ \t]*- name:[ \t]*zephyr[ \t]*$/) }
-              /^[ \t]*self:/ { z = 0 }
-              z && !d && /^[ \t]*revision:/ { match($0, /^[ \t]*revision:[ \t]*/); print substr($0, 1, RLENGTH) rev; d = 1; n++; next }
-              { print }
-              END { exit (n == 1 ? 0 : 1) }'
-          }
+          zephyr_rev() { westpin -v mode=rev; }
+          pin_text() { westpin -v mode=pin -v rev="$1"; }
           west_at() {   # api token commit -> west.yml at that commit
             gh_get "$2" "${1}/contents/west.yml?ref=${3}" | jq -r '.content // empty' | base64 -d
           }
@@ -1510,13 +1563,15 @@ jobs:
           }
 
           check "zephyr"    "$Z_API" "$Z_TOKEN" "$P_TOKEN" "$Z_NEXT" "$Z_MAIN" "$PICK"
-          # ti-zephyr with PIN: main gets the west.yml commit on top. ST: push
-          # (a new west.yml commit is needed: PIN_PARENTS are its parents), same
-          # (main is already that commit for this tag), fail. Main may be ahead
-          # of next only by earlier promotions' west.yml commits.
-          PIN_PARENTS=""; PIN_KIND=""; PIN_SHA=""; PIN_OLD_REV=""
+          # ti-zephyr with PIN: main becomes the tested commit plus one west.yml
+          # commit (its only parent is the tested commit). ST: push, same (main
+          # is already that for this tag), fail. PIN_KIND: ff (main is behind
+          # the tested commit: a fast-forward) or replace (main ends in earlier
+          # west.yml commits: they are replaced, with a force push). Main may
+          # differ from the tested commit only by those west.yml commits.
+          PIN_PARENTS=""; PIN_KIND=""; PIN_SHA=""; PIN_OLD_REV=""; PIN_DROP=""
           check_pin() {   # api read-token push-token next main commit main-sha
-            local NAME="ti-zephyr" API="$1" TOK="$2" PTOK="$3" NEXT="$4" MAIN="$5" SHA="$6" MSHA="$7" S CJ XJ BAD FILES REV
+            local NAME="ti-zephyr" API="$1" TOK="$2" PTOK="$3" NEXT="$4" MAIN="$5" SHA="$6" MSHA="$7" S CJ XJ BAD FILES REV WY
             if [[ ! "$SHA" =~ ^[0-9a-f]{40}$ ]]; then
               ST[$NAME]=fail; WHY[$NAME]="build #${PICK_BUILD} does not record which ${NAME} commit it tested"; return
             fi
@@ -1548,21 +1603,28 @@ jobs:
                   # main is the tested commit plus west.yml commits: done if it is pinned to this tag.
                   REV=$(west_at "$API" "$TOK" "$MSHA" | zephyr_rev || true)
                   if [[ "$REV" == "$SNAP_TAG" ]]; then ST[$NAME]=same; return; fi
-                  PIN_PARENTS="$MSHA"; PIN_KIND="top"; AHEADN[$NAME]=0
+                  AHEADN[$NAME]=0
                 else
-                  PIN_PARENTS="$MSHA $SHA"; PIN_KIND="join"
                   AHEADN[$NAME]=$(echo "$CJ" | jq -r '.ahead_by // "?"')
-                fi ;;
+                fi
+                # Only the CI's own west.yml commits are replaced: everything else
+                # on main is in the tested commit's history (checked above).
+                PIN_PARENTS="$SHA"; PIN_KIND="replace"
+                PIN_DROP=$(echo "$XJ" | jq -r '[.commits[]?.sha[0:12]] | join(", ")') ;;
               *)
                 ST[$NAME]=fail; WHY[$NAME]="cannot compare \`${MAIN}\` with the tested commit (\`${S:-unreadable}\`)"; return ;;
             esac
             if [[ -z "$REPORT_ONLY" && -z "$PTOK" ]]; then
               ST[$NAME]=fail; WHY[$NAME]="no token with write access (set up the promotion GitHub App: secrets PROMOTION_APP_CLIENT_ID and PROMOTION_APP_KEY)"; return
             fi
-            PIN_OLD_REV=$(west_at "$API" "$TOK" "$SHA" | zephyr_rev || true)
-            if [[ -z "$PIN_OLD_REV" ]]; then
-              ST[$NAME]=fail; WHY[$NAME]="west.yml at the tested commit \`${SHA:0:12}\` has no revision line in its zephyr entry"; return
+            WY=$(west_at "$API" "$TOK" "$SHA" || true)
+            if [[ -z "$WY" ]]; then
+              ST[$NAME]=fail; WHY[$NAME]="cannot read west.yml at the tested commit \`${SHA:0:12}\`"; return
             fi
+            if ! PIN_OLD_REV=$(printf '%s\n' "$WY" | zephyr_rev); then
+              ST[$NAME]=fail; WHY[$NAME]="west.yml at the tested commit \`${SHA:0:12}\` has no single project named zephyr in its projects list"; return
+            fi
+            PIN_OLD_REV="${PIN_OLD_REV:-(none, west default)}"
             ST[$NAME]=push
           }
           # Makes the west.yml commit (not on any branch yet): the tested
@@ -1571,7 +1633,7 @@ jobs:
             local API="$1" PTOK="$2" SHA="$3" OLD NEW BLOB BASE TREE MSG PJ PA
             post() { curl -s -X POST -H "Authorization: Bearer $PTOK" -H "Accept: application/vnd.github+json" "${API}/$1" -d "$2" | jq -r '.sha // empty' || true; }
             OLD=$(west_at "$API" "$PTOK" "$SHA" || true)
-            NEW=$(printf '%s\n' "$OLD" | pin_text "$SNAP_TAG") || { echo "west.yml at ${SHA:0:12}: no zephyr revision line to change"; return 1; }
+            NEW=$(printf '%s\n' "$OLD" | pin_text "$SNAP_TAG") || { echo "west.yml at ${SHA:0:12}: no single project named zephyr to change"; return 1; }
             BLOB=$(post git/blobs "$(jq -n --arg c "$NEW" '{content: ($c + "\n"), encoding: "utf-8"}')")
             BASE=$(gh_get "$PTOK" "${API}/git/commits/${SHA}" | jq -r '.tree.sha // empty' || true)
             [[ -n "$BLOB" && -n "$BASE" ]] || { echo "could not prepare the west.yml commit (blob '${BLOB}', tree '${BASE}')"; return 1; }
@@ -1692,8 +1754,7 @@ jobs:
                 elif [[ "$NAME" == ti-zephyr && -n "$PIN" ]]; then
                   case "$PIN_KIND" in
                     ff)   echo "- **${NAME}**: would move \`${M}\` to \`${C:0:12}\` (${AHEADN[$NAME]} commits) plus one commit setting west.yml's zephyr revision \`${PIN_OLD_REV}\` -> \`${SNAP_TAG}\`." ;;
-                    join) echo "- **${NAME}**: would add one commit on \`${M}\` with two parents (main and \`${C:0:12}\`, ${AHEADN[$NAME]} new commits from next) setting west.yml's zephyr revision \`${PIN_OLD_REV}\` -> \`${SNAP_TAG}\`." ;;
-                    *)    echo "- **${NAME}**: would add one commit on \`${M}\` setting west.yml's zephyr revision \`${PIN_OLD_REV}\` -> \`${SNAP_TAG}\`." ;;
+                    *)    echo "- **${NAME}**: would set \`${M}\` to \`${C:0:12}\` (${AHEADN[$NAME]} new commits from next) plus one commit setting west.yml's zephyr revision \`${PIN_OLD_REV}\` -> \`${SNAP_TAG}\`, replacing the earlier west.yml commit(s) ${PIN_DROP} (force push of \`${M}\`)." ;;
                   esac
                 else echo "- **${NAME}**: would fast-forward \`${M}\` to \`${C:0:12}\`, ${AHEADN[$NAME]} commits."; fi
               done
@@ -1702,23 +1763,44 @@ jobs:
             exit 0
           fi
 
-          # force:false makes GitHub refuse anything that is not a fast-forward,
-          # so history can never be rewritten here.
+          # force:false makes GitHub refuse anything that is not a fast-forward.
+          # The only force push is ti-zephyr main replacing the CI's own west.yml
+          # commit(s); it is done only if main is still at the commit that was
+          # checked (lease), so a change made in the meantime is never lost.
           PUSHED=""; FAILED=""
-          push() {   # name api push-token main commit
-            local NAME="$1" API="$2" PTOK="$3" MAIN="$4" SHA="$5" CODE
+          lease_ok() {   # api token main expected-sha
+            local NOW
+            NOW=$(gh_get "$2" "${1}/git/ref/heads/${3}" | jq -r '.object.sha // empty' || true)
+            [[ "$NOW" == "$4" ]] && return 0
+            echo "ti-zephyr ${3} moved from ${4:0:12} to ${NOW:-unreadable} since it was checked: not replacing it"
+            return 1
+          }
+          push() {   # name api push-token main commit [force expected-sha]
+            local NAME="$1" API="$2" PTOK="$3" MAIN="$4" SHA="$5" FORCE="${6:-false}" WAS="${7:-}" CODE
+            if [[ "$FORCE" == true ]] && ! lease_ok "$API" "$PTOK" "$MAIN" "$WAS"; then
+              echo "- **${NAME}**: \`${MAIN}\` changed while the promotion ran, so it was not replaced. Run the workflow again." >> "$GITHUB_STEP_SUMMARY"
+              FAILED="$NAME"; return
+            fi
             CODE=$(curl -s -o /tmp/push.json -w '%{http_code}' -X PATCH \
               -H "Authorization: Bearer $PTOK" \
               -H "Accept: application/vnd.github+json" \
               "${API}/git/refs/heads/${MAIN}" \
-              -d "{\"sha\":\"${SHA}\",\"force\":false}")
+              -d "{\"sha\":\"${SHA}\",\"force\":${FORCE}}")
             if [[ "$CODE" != "200" ]]; then
               echo "PUSH REFUSED ${NAME} (HTTP $CODE):"; cat /tmp/push.json
-              echo "- **${NAME}**: GitHub refused the push (HTTP $CODE). Usually the promotion GitHub App is not on the bypass list of the protected \`${MAIN}\`." >> "$GITHUB_STEP_SUMMARY"
+              if [[ "$FORCE" == true ]]; then
+                echo "- **${NAME}**: GitHub refused the push (HTTP $CODE). Replacing last week's west.yml commit needs a force push: the promotion GitHub App must be allowed to force-push \`${MAIN}\` (bypass list of its protection)." >> "$GITHUB_STEP_SUMMARY"
+              else
+                echo "- **${NAME}**: GitHub refused the push (HTTP $CODE). Usually the promotion GitHub App is not on the bypass list of the protected \`${MAIN}\`." >> "$GITHUB_STEP_SUMMARY"
+              fi
               FAILED="$NAME"; return
             fi
-            echo "Promoted ${NAME}: ${MAIN} is now at ${SHA:0:12}"
-            echo "- **${NAME}**: \`${MAIN}\` fast-forwarded to \`${SHA:0:12}\` (${AHEADN[$NAME]} commits)." >> "$GITHUB_STEP_SUMMARY"
+            echo "Promoted ${NAME}: ${MAIN} is now at ${SHA:0:12}${6:+ (force push)}"
+            if [[ "$FORCE" == true ]]; then
+              echo "- **${NAME}**: \`${MAIN}\` set to \`${SHA:0:12}\` (${AHEADN[$NAME]} new commits from next), replacing the earlier west.yml commit(s) ${PIN_DROP} (force push; each stays reachable through its tag)." >> "$GITHUB_STEP_SUMMARY"
+            else
+              echo "- **${NAME}**: \`${MAIN}\` fast-forwarded to \`${SHA:0:12}\` (${AHEADN[$NAME]} commits)." >> "$GITHUB_STEP_SUMMARY"
+            fi
             PUSHED="${PUSHED} ${NAME}"
           }
           # The west.yml commit is made before anything moves: if it cannot be
@@ -1731,12 +1813,20 @@ jobs:
             fi
             T_TAG_AT="$PIN_SHA"
           fi
+          # Before anything moves: ti-zephyr main must still be what was checked.
+          if [[ "${ST[ti-zephyr]}" == push && "$PIN_KIND" == replace ]] && ! lease_ok "$T_API" "$P_TOKEN" "$T_MAIN" "$T_MAIN_SHA"; then
+            echo "**Nothing promoted.** ti-zephyr \`${T_MAIN}\` changed while the promotion ran. Run the workflow again." >> "$GITHUB_STEP_SUMMARY"
+            exit 1
+          fi
           [[ "${ST[zephyr]}" == push ]] && push "zephyr" "$Z_API" "$P_TOKEN" "$Z_MAIN" "$PICK"
           if [[ -z "$FAILED" && "${ST[ti-zephyr]}" == push ]]; then
             if [[ -n "$PIN" ]]; then
-              push "ti-zephyr" "$T_API" "$P_TOKEN" "$T_MAIN" "$PIN_SHA"
-              JOINTXT=""; [[ "$PIN_KIND" == join ]] && JOINTXT="; its parents are the old main and the tested commit"
-              [[ -z "$FAILED" ]] && echo "  (\`${PIN_SHA:0:12}\` = the tested \`${PICK_TIZ:0:12}\` plus west.yml's zephyr revision \`${PIN_OLD_REV}\` -> \`${SNAP_TAG}\`${JOINTXT})" >> "$GITHUB_STEP_SUMMARY"
+              if [[ "$PIN_KIND" == replace ]]; then
+                push "ti-zephyr" "$T_API" "$P_TOKEN" "$T_MAIN" "$PIN_SHA" true "$T_MAIN_SHA"
+              else
+                push "ti-zephyr" "$T_API" "$P_TOKEN" "$T_MAIN" "$PIN_SHA"
+              fi
+              [[ -z "$FAILED" ]] && echo "  (\`${PIN_SHA:0:12}\` = the tested \`${PICK_TIZ:0:12}\` plus west.yml's zephyr revision \`${PIN_OLD_REV}\` -> \`${SNAP_TAG}\`; its only parent is the tested commit)" >> "$GITHUB_STEP_SUMMARY"
             else
               push "ti-zephyr" "$T_API" "$P_TOKEN" "$T_MAIN" "$PICK_TIZ"
             fi
@@ -1879,9 +1969,59 @@ jobs:
           ZREV=$(curl -sf -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/vnd.github+json" \
                    "https://api.github.com/repos/${TIZ_REPO}/contents/west.yml?ref=${TIZ_REF:-$TAG}" \
                  | jq -r '.content // empty' | base64 -d \
-                 | awk '/^[ \t]*- name:/ { z = ($0 ~ /^[ \t]*- name:[ \t]*zephyr[ \t]*$/) }
-                        /^[ \t]*self:/ { z = 0 }
-                        z && /^[ \t]*revision:/ { sub(/^[ \t]*revision:[ \t]*/, ""); sub(/[ \t]*(#.*)?$/, ""); print; exit }' || true)
+                 | awk -v mode=rev '
+                   function indent(s) { match(s, /^ */); return RLENGTH }
+                   function unq(s) {
+                     sub(/^[ \t]+/, "", s); sub(/[ \t]+#.*$/, "", s); sub(/[ \t]+$/, "", s)
+                     if (s ~ /^".*"$/ || s ~ /^\047.*\047$/) s = substr(s, 2, length(s) - 2)
+                     return s
+                   }
+                   function keyof(i, ki,    s) {
+                     s = L[i]
+                     if (indent(s) == ki - 2 && s ~ /^ *- /) s = substr(s, ki - 1)      # "- key: v"
+                     else if (indent(s) == ki) s = substr(s, ki + 1)
+                     else return ""
+                     sub(/^ *- */, "", s)
+                     if (s !~ /^[A-Za-z_][A-Za-z0-9_-]*:/) return ""
+                     sub(/:.*/, "", s); return s
+                   }
+                   function valof(i,    s) { s = L[i]; sub(/^[^:]*:/, "", s); return unq(s) }
+                   { L[NR] = $0 }
+                   END {
+                     for (i = 1; i <= NR; i++) if (L[i] ~ /^ *projects:[ \t]*(#.*)?$/) { p = i; break }
+                     if (!p) exit 3
+                     pind = indent(L[p]); ii = -1; n = 0; zs = 0; ze = 0
+                     for (i = p + 1; i <= NR + 1; i++) {
+                       if (i <= NR && L[i] ~ /^[ \t]*(#.*)?$/) continue                   # blank or comment
+                       li = (i <= NR) ? indent(L[i]) : -1
+                       item = (i <= NR && L[i] ~ /^ *-( |$)/)
+                       if (ii < 0 && item && li >= pind) ii = li
+                       if (i > NR || li < ii || (li == ii && !item) || (ii < 0 && li <= pind)) { if (s) { E[n] = i - 1 } ; break }
+                       if (item && li == ii) { if (s) E[n] = i - 1; n++; S[n] = i; s = i }
+                     }
+                     ki = ii + 2; found = 0
+                     for (k = 1; k <= n; k++) {
+                       nm = 0; rv = 0
+                       for (i = S[k]; i <= E[k]; i++) {
+                         key = keyof(i, ki)
+                         if (key == "name") nm = i
+                         if (key == "revision") rv = i
+                       }
+                       if (nm && valof(nm) == "zephyr") { found++; zn = nm; zr = rv }
+                     }
+                     if (found != 1) exit 4
+                     if (mode == "rev") { if (zr) print valof(zr); exit 0 }
+                     for (i = 1; i <= NR; i++) {
+                       if (i == zr) {
+                         s = L[i]; match(s, /revision:[ \t]*/); head = substr(s, 1, RSTART + RLENGTH - 1)
+                         tail = substr(s, RSTART + RLENGTH); c = ""
+                         if (match(tail, /[ \t]+#.*$/)) c = substr(tail, RSTART)
+                         print head rev c; continue
+                       }
+                       print L[i]
+                       if (i == zn && !zr) { sp = ""; for (j = 0; j < ki; j++) sp = sp " "; print sp "revision: " rev }
+                     }
+                   }' || true)
           if [[ -z "${IN_INSTALLERS:-}" && "$ZREV" == "$TAG" ]]; then
             echo "zephyr: ti-zephyr \`${TIZ_REF:-$TAG}\` names zephyr \`${TAG}\` in its west.yml, so the installers have exactly the tested zephyr." >> "$SUM"
           elif [[ -z "${IN_INSTALLERS:-}" && "$Z_COMMIT" =~ ^[0-9a-f]{40}$ ]]; then
